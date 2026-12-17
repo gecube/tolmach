@@ -294,7 +294,9 @@ async fn handle_op(
                     None => unknown.push(k.to_string()),
                 }
             }
-            out.push(json(serde_json::json!({"type":"subscribed","req_id":req_id,"keys":known,"unknown":unknown,"denied":denied})));
+            out.push(json(
+                serde_json::json!({"type":"subscribed","req_id":req_id,"keys":known,"unknown":unknown,"denied":denied}),
+            ));
         }
         "unsubscribe" => {
             for k in op.keys.iter().filter_map(|k| parse_key(k)) {
