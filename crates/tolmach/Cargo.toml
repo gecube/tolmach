@@ -1,0 +1,25 @@
+[package]
+name = "tolmach"
+version.workspace = true
+edition.workspace = true
+description = "FIX connectivity for trading platforms: codec, sans-IO sessions, venue plugins, runtime"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[features]
+default = ["lmax", "binance"]
+lmax = ["dep:tolmach-venue-lmax"]
+binance = ["dep:tolmach-venue-binance"]
+
+[dependencies]
+tolmach-fix = { workspace = true }
+tolmach-session = { workspace = true }
+tolmach-model = { workspace = true }
+tolmach-venue = { workspace = true }
+tolmach-engine = { workspace = true }
+tolmach-venue-lmax = { workspace = true, optional = true }
+tolmach-venue-binance = { workspace = true, optional = true }

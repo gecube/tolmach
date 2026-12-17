@@ -2,10 +2,12 @@
 name = "tolmach-store-pg"
 version.workspace = true
 edition.workspace = true
+description = "Postgres order store for tolmach: orders survive failover, idempotency enforced by the database"
 license.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
 categories.workspace = true
+readme.workspace = true
 repository.workspace = true
 
 [dependencies]

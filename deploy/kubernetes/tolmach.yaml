@@ -54,7 +54,7 @@ spec:
                   matchLabels: {app.kubernetes.io/name: tolmach}
       containers:
         - name: tolmach
-          image: ghcr.io/gecube/tolmach:latest
+          image: ghcr.io/gecube/tolmach:0.1.0
           ports:
             - {name: http, containerPort: 8080}
           env:

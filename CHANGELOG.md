@@ -1,0 +1,25 @@
+# Changelog
+
+## 0.1.0 — 2026-12-17
+
+First release. Early: the architecture is settled and tested against live venues; APIs will
+still change.
+
+- **Codec** (`tolmach-fix`): zero-copy messages, streaming framer with resync, length-prefixed
+  data fields, tolerant of venue dialects (zero-padded BodyLength, any timestamp precision).
+- **Session** (`tolmach-session`): sans-IO FIX session — logon/logout, heartbeats, test
+  requests, gap detection and fill, resend answered with GapFill, a ready gate and settle
+  window for application messages, out-ceiling for safe failover; trading schedules with
+  daily breaks and silent sequence resets, DST-aware.
+- **Model** (`tolmach-model`): quotes, L2 books, orders, executions, an order tracker.
+- **Venues**: Binance Spot (Ed25519 logon, book ticker and depth, orders, REST reconciliation,
+  per-replica SenderCompIDs) and LMAX Global (17 major pairs built in, orders, status
+  requests). The plugin contract (`tolmach-venue`) lets private venues live out of tree.
+- **Runtime** (`tolmach-engine`): session drivers with reconnect and schedules, a quote hub
+  with per-client conflation, leases with fencing and sequence watermarks, order routing with
+  idempotency, forwarding and reconciliation, latency histograms.
+- **Kubernetes** (`tolmach-coord-k8s`): leader election on Leases, state in annotations.
+- **Orders in Postgres** (`tolmach-store-pg`): survive failover, optional TLS.
+- **Gateway** (`tolmach-server`, binary `tolmach`): WebSocket quotes and orders for many
+  clients, bearer tokens with entitlements, relays between replicas, hot-hot market data
+  where venues allow it, `/metrics`, a CLI (`serve`, `check`, `watch`, `order`, `token`).

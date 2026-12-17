@@ -10,17 +10,18 @@ rust-version = "1.88"
 keywords = ["fix", "trading", "fix-protocol", "fintech", "market-data"]
 categories = ["finance", "network-programming"]
 repository = "https://github.com/gecube/tolmach"
+readme = "README.md"
 
 [workspace.dependencies]
-tolmach-fix = { path = "crates/tolmach-fix" }
-tolmach-session = { path = "crates/tolmach-session" }
-tolmach-model = { path = "crates/tolmach-model" }
-tolmach-venue = { path = "crates/tolmach-venue" }
-tolmach-engine = { path = "crates/tolmach-engine" }
-tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s" }
-tolmach-store-pg = { path = "crates/tolmach-store-pg" }
-tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax" }
-tolmach-venue-binance = { path = "venues/tolmach-venue-binance" }
+tolmach-fix = { path = "crates/tolmach-fix", version = "0.1.0" }
+tolmach-session = { path = "crates/tolmach-session", version = "0.1.0" }
+tolmach-model = { path = "crates/tolmach-model", version = "0.1.0" }
+tolmach-venue = { path = "crates/tolmach-venue", version = "0.1.0" }
+tolmach-engine = { path = "crates/tolmach-engine", version = "0.1.0" }
+tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s", version = "0.1.0" }
+tolmach-store-pg = { path = "crates/tolmach-store-pg", version = "0.1.0" }
+tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax", version = "0.1.0" }
+tolmach-venue-binance = { path = "venues/tolmach-venue-binance", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

@@ -2797,6 +2797,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tolmach"
+version = "0.1.0"
+dependencies = [
+ "tolmach-engine",
+ "tolmach-fix",
+ "tolmach-model",
+ "tolmach-session",
+ "tolmach-venue",
+ "tolmach-venue-binance",
+ "tolmach-venue-lmax",
+]
+
+[[package]]
 name = "tolmach-coord-k8s"
 version = "0.1.0"
 dependencies = [

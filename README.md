@@ -6,13 +6,19 @@ FIX connectivity for trading platforms, in Rust.
 on one side and a single, venue-neutral model on the other: quotes, books, orders,
 executions. It is a set of building blocks and a ready gateway made from them.
 
-> **Status: early prototype (0.1).** The architecture is settled and tested against live
-> venues; APIs will still change. Not yet published on crates.io.
+> **Status: early (0.1).** The architecture is settled and tested against live venues; APIs
+> will still change.
+
+```sh
+cargo add tolmach                          # the building blocks
+docker run ghcr.io/gecube/tolmach:0.1.0    # the gateway (linux/amd64, linux/arm64)
+```
 
 ## What is inside
 
 | Crate | What it gives you |
 |---|---|
+| `tolmach` | One dependency for the building blocks below (re-exports; features `lmax`, `binance`). |
 | `tolmach-fix` | FIX tag=value codec. Zero-copy messages, streaming framer with resync, length-prefixed data fields. Tolerant where venues differ (zero-padded BodyLength, any SendingTime precision), strict where it matters (BodyLength and CheckSum). |
 | `tolmach-session` | The FIX session layer as a **sans-IO state machine**: logon/logout, heartbeats, test requests, gap detection, ResendRequest/GapFill, sequence resets, trading schedules with daily breaks. No sockets, no clock: every venue quirk and every production incident becomes a deterministic unit test. |
 | `tolmach-model` | Venue-neutral types: `Quote`, an L2 `Book`, `NewOrder`/`Execution`, an `OrderTracker`. |
@@ -26,17 +32,17 @@ executions. It is a set of building blocks and a ready gateway made from them.
 ## Quick start
 
 ```sh
-cargo build --release -p tolmach-server
+cargo install tolmach-server                    # or: cargo build --release -p tolmach-server
 cp examples/tolmach.example.toml tolmach.toml   # fill in your venue accounts
-./target/release/tolmach check -c tolmach.toml  # parse, load credentials, build sessions
-./target/release/tolmach serve -c tolmach.toml
+tolmach check -c tolmach.toml  # parse, load credentials, build sessions
+tolmach serve -c tolmach.toml
 ```
 
 Then open <http://localhost:8080/> for a live quote table, or from a terminal:
 
 ```sh
-./target/release/tolmach watch ws://localhost:8080/ws            # every quote, with latency
-./target/release/tolmach watch ws://localhost:8080/ws --seconds 30 --quiet   # latency summary
+tolmach watch ws://localhost:8080/ws            # every quote, with latency
+tolmach watch ws://localhost:8080/ws --seconds 30 --quiet   # latency summary
 ```
 
 Both bundled venues have free test environments: the
@@ -196,8 +202,15 @@ impl Venue for MyVenue {
 }
 ```
 
-Plugins can live outside this repository; register them in your own binary alongside the
-bundled ones (see `crates/tolmach-server/src/main.rs`).
+Plugins can live outside this repository. A gateway build with your own venues is one line:
+
+```rust
+fn main() -> anyhow::Result<()> {
+    tolmach_server::cli::main(|registry| {
+        registry.register(std::sync::Arc::new(MyVenue));
+    })
+}
+```
 
 ## License
 

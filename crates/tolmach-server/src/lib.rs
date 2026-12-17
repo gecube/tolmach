@@ -2,6 +2,7 @@
 //! follower relay. The `tolmach` binary is a thin CLI over this.
 
 pub mod auth;
+pub mod cli;
 pub mod config;
 pub mod forward;
 pub mod relay;
