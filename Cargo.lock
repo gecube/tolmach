@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "tolmach-engine",
  "tolmach-fix",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-coord-k8s"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-engine"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-fix"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-model"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "rust_decimal",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-session"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-store-pg"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-venue"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-venue-binance"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-venue-deribit"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "tolmach-venue-lmax"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "rust_decimal",

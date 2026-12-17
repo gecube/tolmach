@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-17
 
 - **Deribit** venue plugin (`tolmach-venue-deribit`, feature `deribit`, registered in the
   gateway): market data over FIX 4.4 from `fix-test.deribit.com` and `fix.deribit.com`. Logon
