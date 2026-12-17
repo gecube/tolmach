@@ -45,6 +45,15 @@ tolmach watch ws://localhost:8080/ws            # every quote, with latency
 tolmach watch ws://localhost:8080/ws --seconds 30 --quiet   # latency summary
 ```
 
+The page above is served by the gateway itself and needs `auth.mode = "none"`. To show a
+gateway that uses tokens, run a read-only view in front of it: it subscribes with its own
+token, keeps the latest quote per instrument and serves the same page, so browsers never see
+the token and cannot send anything upstream. Its feed bar adds `upstream`, live or down.
+
+```sh
+tolmach view wss://gateway:8080/ws --token-file view.token --ca-file ca.crt --listen 0.0.0.0:8081
+```
+
 Both bundled venues have free test environments: the
 [Binance Spot testnet](https://testnet.binance.vision/) (register an Ed25519 public key) and
 the LMAX Global demo (ask LMAX to enable FIX on a demo account).

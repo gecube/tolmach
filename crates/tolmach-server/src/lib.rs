@@ -7,4 +7,5 @@ pub mod config;
 pub mod forward;
 pub mod relay;
 pub mod tls;
+pub mod view;
 pub mod ws;

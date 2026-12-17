@@ -67,6 +67,27 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
+    /// Serve the live quote page from a running gateway: subscribe with a token, show the
+    /// quotes to browsers. The token stays here, and the page is read-only.
+    View {
+        #[arg(default_value = "ws://127.0.0.1:8080/ws")]
+        url: String,
+        /// File with a bearer token (needed when the gateway uses tokens).
+        #[arg(long, env = "TOLMACH_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
+        /// CA to verify a wss:// gateway by (default: the public web roots).
+        #[arg(long, env = "TOLMACH_CA_FILE")]
+        ca_file: Option<PathBuf>,
+        /// Instrument keys (`venue:SYMBOL`), default all the token may read.
+        #[arg(short, long)]
+        keys: Vec<String>,
+        /// Where browsers connect.
+        #[arg(long, env = "TOLMACH_VIEW_LISTEN", default_value = "127.0.0.1:8081")]
+        listen: std::net::SocketAddr,
+        /// Log as JSON lines (for log shippers).
+        #[arg(long, env = "TOLMACH_LOG_JSON")]
+        log_json: bool,
+    },
     /// Tokens for `[[auth.token]]`.
     Token {
         #[command(subcommand)]
@@ -157,6 +178,10 @@ async fn run(cli: Cli, reg: Registry) -> Result<()> {
         }
         Cmd::Watch { url, token_file, ca_file, keys, seconds, quiet } => {
             watch_cmd(url, token_file, ca_file, keys, seconds, quiet).await
+        }
+        Cmd::View { url, token_file, ca_file, keys, listen, log_json } => {
+            init_tracing(log_json);
+            view_cmd(url, token_file, ca_file, keys, listen).await
         }
         Cmd::Token { cmd: TokenCmd::New } => {
             let (token, hash) = auth::new_token();
@@ -477,6 +502,32 @@ async fn order_cmd(url: String, token_file: PathBuf, ca_file: Option<PathBuf>, c
             break;
         }
     }
+    Ok(())
+}
+
+async fn view_cmd(
+    url: String,
+    token_file: Option<PathBuf>,
+    ca_file: Option<PathBuf>,
+    keys: Vec<String>,
+    listen: std::net::SocketAddr,
+) -> Result<()> {
+    use crate::view::{ViewOptions, ViewState, follow, router};
+    let token = match &token_file {
+        Some(f) => {
+            Some(std::fs::read_to_string(f).with_context(|| format!("token file {}", f.display()))?.trim().to_string())
+        }
+        None => None,
+    };
+    let tls = match &ca_file {
+        Some(f) => Some(crate::tls::ClientTls::new(Some(&f.display().to_string()), None)?),
+        None => None,
+    };
+    let st = Arc::new(ViewState::default());
+    tokio::spawn(follow(st.clone(), ViewOptions { upstream: url.clone(), token, tls, keys }));
+    let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    info!(%listen, upstream = %url, "serving the live page");
+    axum::serve(listener, router(st)).with_graceful_shutdown(shutdown_signal()).await?;
     Ok(())
 }
 

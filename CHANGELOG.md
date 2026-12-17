@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`tolmach view`**: a read-only web client of a running gateway. It subscribes with a token,
+  keeps the latest quote per instrument and status per feed, and serves the live page to
+  browsers (snapshot, then every update; a slow browser skips to the latest). The token stays
+  on the view's side and no operation is forwarded. The page shows the upstream connection as
+  the feed `upstream`; the view reconnects with backoff (0.5 s doubling to 30 s).
+
 ## 0.2.0 — 2026-12-17
 
 - **Book levels in quotes.** `Quote` carries `bids` and `asks` (best first) when a venue sends
