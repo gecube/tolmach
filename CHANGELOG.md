@@ -7,6 +7,15 @@
   signed with the API key's Client ID and secret; full refreshes of 1, 10 or 20 levels, or the
   whole book incrementally (option `incremental`). No order entry yet.
 
+## 0.2.2 — 2026-12-17
+
+- **Live page: what is stale and what is only quiet.** A row turns grey when no feed of its
+  venue is live, or the page lost the gateway (or `tolmach view` lost its upstream): those
+  prices may be out of date. A new `age` column shows the time since the last update, which
+  alone marks nothing, since a book-ticker feed is silent while the top of book holds (up to
+  46 s between updates on a Binance testnet pair). Bid and ask both show ▲/▼ for the direction
+  of their last change; a price the venue marks not tradable is shown in italics.
+
 ## 0.2.1 — 2026-12-17
 
 - **`tolmach view`**: a read-only web client of a running gateway. It subscribes with a token,
