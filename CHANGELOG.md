@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-17
 
 - **Book levels in quotes.** `Quote` carries `bids` and `asks` (best first) when a venue sends
   depth; `Level` gains `min_size` (MinQty, 110), `quote_ref` (QuoteEntryID, 299) and a per-level

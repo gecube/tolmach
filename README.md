@@ -6,12 +6,12 @@ FIX connectivity for trading platforms, in Rust.
 on one side and a single, venue-neutral model on the other: quotes, books, orders,
 executions. It is a set of building blocks and a ready gateway made from them.
 
-> **Status: early (0.1).** The architecture is settled and tested against live venues; APIs
+> **Status: early (0.2).** The architecture is settled and tested against live venues; APIs
 > will still change.
 
 ```sh
 cargo add tolmach                          # the building blocks
-docker run ghcr.io/gecube/tolmach:0.1.0    # the gateway (linux/amd64, linux/arm64)
+docker run ghcr.io/gecube/tolmach:0.2.0    # the gateway (linux/amd64, linux/arm64)
 ```
 
 ## What is inside
