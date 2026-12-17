@@ -1,15 +1,15 @@
 //! HTTP and WebSocket front: many clients, near real time, with tokens and entitlements.
 //!
 //! Protocol (JSON text frames):
-//! * client → `{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}` (`"*"` = all
-//!   the token may see), `{"op":"unsubscribe","keys":[...]}`, `{"op":"list"}`,
+//! * client → `{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"],"req_id":7}` (`"*"` =
+//!   all the token may see; `req_id` optional, echoed in the reply), `{"op":"unsubscribe","keys":[...]}`, `{"op":"list"}`,
 //!   `{"op":"ping","id":1}`;
 //!   orders: `{"op":"place","client_id":"c1","venue":"binance","symbol":"BTC/USDT",
 //!   "side":"buy","qty":"0.001","type":"limit","price":"30000","tif":"gtc"}`,
 //!   `{"op":"cancel","client_id":"c1"}`, `{"op":"orders"}`
 //! * server → `{"type":"quote",...}` (snapshot first, then every update),
-//!   `{"type":"status",...}` per feed, `{"type":"subscribed","keys":[...],"unknown":[...],
-//!   "denied":[...]}`, `{"type":"instruments",...}`, `{"type":"pong",...}`,
+//!   `{"type":"status",...}` per feed, `{"type":"subscribed","req_id":..,"keys":[...],
+//!   "unknown":[...],"denied":[...]}` (the `req_id` of the subscribe, if it had one), `{"type":"instruments",...}`, `{"type":"pong",...}`,
 //!   `{"type":"ack",...}`, `{"type":"execution"|"rejected"|"cancel_rejected",...}`,
 //!   `{"type":"orders",...}`, `{"type":"error",...}`
 //!
@@ -294,7 +294,7 @@ async fn handle_op(
                     None => unknown.push(k.to_string()),
                 }
             }
-            out.push(json(serde_json::json!({"type":"subscribed","keys":known,"unknown":unknown,"denied":denied})));
+            out.push(json(serde_json::json!({"type":"subscribed","req_id":req_id,"keys":known,"unknown":unknown,"denied":denied})));
         }
         "unsubscribe" => {
             for k in op.keys.iter().filter_map(|k| parse_key(k)) {
