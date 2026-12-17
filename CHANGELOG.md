@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-17
 
 - **Live page: what is stale and what is only quiet.** A row turns grey when no feed of its
   venue is live, or the page lost the gateway (or `tolmach view` lost its upstream): those
