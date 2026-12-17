@@ -1,0 +1,19 @@
+[package]
+name = "tolmach-model"
+version.workspace = true
+edition.workspace = true
+description = "Venue-neutral trading types: quotes, books, orders, executions, order tracking"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+rust_decimal = { version = "1.43.0", features = ["serde-str", "macros"] }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+serde_json = "1.0.157"

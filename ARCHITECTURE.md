@@ -1,0 +1,172 @@
+# Architecture
+
+```text
+                 ┌────────────── tolmach-server (binary `tolmach`) ───────────────┐
+ WebSocket  ◀────┤  ws: subscribe/unsubscribe, snapshot+stream, conflation        │
+ clients         │  relay: standby replicas re-serve the leader's feed            │
+                 │  /healthz /readyz /metrics /v1/status /v1/quotes               │
+                 └───────────────┬───────────────────────────────┬────────────────┘
+                                 │ Hub (one topic per venue:symbol)
+                 ┌───────────────┴──────── tolmach-engine ───────┴────────────────┐
+                 │ SessionDriver ×N: lease → schedule → connect → logon → run     │
+                 │ Coordinator: LocalCoordinator | MemoryCluster | K8sLeases      │
+                 └───────┬───────────────────────────────┬────────────────────────┘
+                         │ bytes, ticks, commands        │ Message / OutMsg
+      ┌──────────────────┴─────────┐      ┌──────────────┴───────────────────────┐
+      │ tolmach-session (sans-IO)  │◀────▶│ venue plugins (tolmach-venue trait)   │
+      │ Session, Schedule          │hooks │ SessionParts, MarketDataAdapter,      │
+      └──────────────┬─────────────┘      │ OrderAdapter → tolmach-model types    │
+                     │                    └───────────────────────────────────────┘
+      ┌──────────────┴─────────────┐
+      │ tolmach-fix: Decoder,      │
+      │ Message, OutMsg, encode    │
+      └────────────────────────────┘
+```
+
+Rule of thumb: nothing above `tolmach-venue` knows a FIX dialect, nothing below it knows the
+platform.
+
+## Codec (`tolmach-fix`)
+
+* `Decoder` frames a byte stream. It accepts zero-padded BodyLength, verifies BodyLength
+  against the CheckSum position and the CheckSum itself, and resynchronises on the next
+  `8=FIX` after garbage or a bad message. Length-prefixed data fields (95/96, 93/89, …) are
+  read by length, so they may contain SOH.
+* `Message` is one `Bytes` buffer plus field offsets: cloning and fan-out are free, and the
+  raw bytes are always available for logging. `Display` masks credential tags.
+* `Message::groups(count_tag, delimiter)` splits repeating groups that sit at the end of a
+  message (market data, executions). Nested groups are left to the adapter.
+* `OutMsg` is what plugins build; the session adds the standard header.
+
+## Session (`tolmach-session`)
+
+`Session` is a pure state machine. Inputs: `on_connected`, `on_message`, `on_tick`,
+`send_app`, `logout`, `on_disconnected`, each with the current time. Outputs: bytes to send,
+application messages to deliver, events, and "disconnect". The driver owns the socket and
+the clock. Consequences:
+
+* every behaviour is a unit test, including replays of real incidents;
+* the same session runs over TCP, TLS, a test harness or a simulator.
+
+Behaviour worth knowing:
+
+* **Ready gate.** Application messages queue until the session is *ready*: logged on, no
+  inbound gap outstanding, and the peer has spoken since Logon (or a configurable settle
+  window passed). A venue that expects a lower MsgSeqNum from us asks for a resend right
+  after its Logon; anything we sent before answering would fall inside our own GapFill and
+  be silently ignored by the venue. With the gate, subscriptions go out after the GapFill.
+* **Resend policy.** Answers ResendRequest with one SequenceReset-GapFill for the whole
+  range; application messages are never replayed (a stale order must not reach a venue
+  twice). If the range covered application messages, the session reports them in
+  `PeerResendRequest { lost_app_seqs }`; the driver re-issues market data subscriptions.
+* **Gap policy.** `RequestResend` (standard: hold later messages, ask, drain in order) or
+  `Accept` (venues without resend support: jump and carry on).
+* **Out-ceiling.** The driver may cap outbound MsgSeqNum; messages at the cap wait until it
+  is raised. This is what makes watermark-based failover safe (below).
+
+### Schedules and silent resets
+
+`Schedule` knows a venue's weekly window, daily breaks (in the venue's time zone, DST-aware)
+and whether sequence numbers restart after a break. `Schedule::epoch(t)` is the start of the
+FIX session that `t` belongs to. The driver stores the epoch with the sequence numbers and
+resets to 1 when it changes.
+
+Some venues restart their sequence numbers at the daily break without sending
+ResetSeqNumFlag. A client whose schedule lacks the break keeps its old `next_in`, and every
+Logon after the break fails with "MsgSeqNum too low" — indefinitely, since nothing ever
+moves the epoch. Model the break and the reset happens on time.
+
+## Venue plugins (`tolmach-venue`)
+
+A plugin implements `Venue`:
+
+* `session(settings) -> SessionParts`: `SessionConfig` (begin string, reset/gap policy,
+  settle window, precision), `SessionHooks` (header fields, logon decoration, admin message
+  inspection), `Schedule`, `Capabilities` (concurrent sessions allowed? resend supported?);
+* `market_data(settings) -> MarketDataAdapter`: canonical symbols to MarketDataRequest,
+  W/X/Y to `MdEvent`;
+* `orders(settings) -> OrderAdapter`: `NewOrder`/`CancelOrder` to FIX, ExecutionReport and
+  CancelReject to `OrderEvent`.
+
+Credentials reach plugins as `Secret`s loaded from files or environment variables; `Debug`
+never prints them. Plugins can live outside this repository: a plugin for a venue whose
+specification is under NDA belongs in a private crate that depends on tolmach.
+
+## Gateway runtime (`tolmach-engine`)
+
+`SessionDriver` runs one session forever:
+
+1. **Standby** until the coordinator grants the lease (followers learn the leader's address).
+2. **Leader term**: restore sequence numbers from the lease state if the epoch matches,
+   persist a ceiling before sending anything, start the renew loop.
+3. Wait while the venue is closed; reset numbers when the epoch moves; connect (Nagle off,
+   rustls with post-quantum key exchange); log on; subscribe (queued behind the ready gate).
+4. Run: decode → session → adapter → hub. Tick every 100 ms for timers and housekeeping.
+5. On disconnect: back off exponentially. If not ready for too long while the venue is open,
+   hand the lease over — the other replica may have the working network path.
+
+### Coordination and fencing
+
+`Coordinator` grants a lease per session. `K8sLeases` implements it on
+`coordination.k8s.io/v1` Leases with client-go semantics: expiry judged on the observer's
+clock (no clock-skew assumptions), every write a compare-and-swap on `resourceVersion`.
+
+* The renew loop renews every 2 s (lease 10 s). It refuses to renew if the session loop has
+  not made progress for 5 s: a hung leader lets its lease lapse.
+* The leader keeps a local deadline: lease start + duration − margin. Every write to the venue
+  checks it. If renewals fail and the deadline is near, the leader steps down and sends
+  Logout while the lease is still its own.
+* A standby takes over only after seeing the Lease unchanged for the full duration, which is
+  always later than the old leader's deadline.
+
+### Sequence numbers as watermarks
+
+Persisting exact sequence numbers would mean a write per message. Instead the lease carries:
+
+* `next_in_floor`, which may lag. Expecting a lower number than the venue sends is harmless:
+  we ask for a resend and the venue gap-fills.
+* `next_out_ceiling`, which leads. The leader persists `next_out + block` before it may send
+  beyond the previous ceiling (the session's out-ceiling enforces it). A successor starts at
+  the ceiling; the venue sees a higher number than it expected, asks us for a resend, and we
+  gap-fill.
+
+So a lease write every couple of seconds is enough, and quote sessions need no database.
+
+### What does need a database
+
+Orders. Idempotent placement across failover (a client's request id → our ClOrdID → venue
+state), and reconciliation after a GapFill covered orders, need durable order state. The
+`OrderTracker` in `tolmach-model` is the in-memory core; a durable store (Postgres) wraps it.
+
+## Fan-out (`Hub` and the WebSocket front)
+
+* One topic per `venue:symbol`: latest update + `tokio::sync::broadcast`. Publishing is
+  O(1); the JSON is produced once per update and shared by reference.
+* A client subscription first gets the latest value, then the stream.
+* A client that lags beyond the channel capacity gets `Lagged`, skips to the latest value
+  for that instrument and carries on (counted in `tolmach_ws_conflated_total`).
+* The client task writes every update that is already waiting and flushes once per burst:
+  one syscall per burst under load, immediate flush when idle.
+* Standby replicas subscribe to the leader like any client and republish, keeping the
+  leader's decode timestamp so clients measure the real path.
+
+## Testing
+
+* Codec, session, schedule: unit tests, including replays of production incidents with
+  neutral identifiers.
+* Plugins: captures from the live test venues (Binance testnet, LMAX demo) and the documented
+  Binance logon signature, byte for byte.
+* Engine: drivers against a scripted FIX acceptor over TCP — single replica, crash failover,
+  and a leader partitioned from the coordinator (it must log out before the standby logs on).
+* Gateway: live runs against the venues; failover in a local kind cluster (SIGSTOP, SIGTERM);
+  a fan-out benchmark with real WebSocket clients.
+
+## Roadmap
+
+* Order entry through the gateway API (with a durable order store), and live tests on the
+  Binance testnet and LMAX demo.
+* Hot-hot replicas for venues that allow concurrent sessions (Binance): zero-gap failover.
+* Make-before-break reconnect on venue maintenance notices.
+* Authentication for WebSocket clients; per-client instrument entitlements.
+* gRPC/Connect API next to WebSocket; Prometheus histograms for wire and fan-out latency.
+* More venues.

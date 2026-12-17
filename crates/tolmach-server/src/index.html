@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tolmach</title>
+<style>
+  body { font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 24px; color: #1d1d1f; background: #fbfbfd; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .muted { color: #6e6e73; }
+  table { border-collapse: collapse; margin-top: 16px; min-width: 720px; }
+  th, td { padding: 6px 12px; text-align: right; border-bottom: 1px solid #e5e5ea; }
+  th:first-child, td:first-child { text-align: left; }
+  td.up { color: #1a7f37; } td.down { color: #c62828; }
+  .feeds span { display: inline-block; margin-right: 12px; }
+  .live { color: #1a7f37; } .dead { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>tolmach</h1>
+<div class="muted">Live quotes over WebSocket. Every update is pushed as it is decoded.</div>
+<div class="feeds" id="feeds"></div>
+<table>
+  <thead><tr><th>instrument</th><th>bid</th><th>ask</th><th>bid size</th><th>ask size</th><th>venue → tolmach</th><th>updates</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+const rows = new Map(), feeds = new Map();
+const tbody = document.getElementById('rows');
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => ws.send(JSON.stringify({op: 'subscribe', keys: ['*']}));
+  ws.onclose = () => setTimeout(connect, 1000);
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'status') { feeds.set(m.feed.session, m.feed); renderFeeds(); return; }
+    if (m.type !== 'quote') return;
+    const key = m.venue + ':' + m.symbol;
+    let r = rows.get(key);
+    if (!r) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td></td><td></td><td></td><td></td><td></td><td></td><td></td>';
+      tbody.appendChild(tr);
+      r = {tr, n: 0, bid: null};
+      rows.set(key, r);
+    }
+    const c = r.tr.children;
+    c[0].textContent = key;
+    c[1].className = r.bid === null ? '' : (Number(m.bid) > r.bid ? 'up' : Number(m.bid) < r.bid ? 'down' : c[1].className);
+    c[1].textContent = m.bid ?? '—'; c[2].textContent = m.ask ?? '—';
+    c[3].textContent = m.bid_size ?? ''; c[4].textContent = m.ask_size ?? '';
+    c[5].textContent = m.venue_time ? (new Date(m.recv_time) - new Date(m.venue_time)) + ' ms' : '';
+    c[6].textContent = ++r.n;
+    r.bid = Number(m.bid);
+  };
+}
+function renderFeeds() {
+  document.getElementById('feeds').innerHTML = [...feeds.values()]
+    .map(f => `<span class="${f.state === 'live' ? 'live' : 'dead'}">● ${f.session} (${f.role})</span>`).join('');
+}
+connect();
+</script>
+</body>
+</html>

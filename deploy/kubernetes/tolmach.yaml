@@ -1,0 +1,109 @@
+# Two replicas, one FIX logon per session: replicas elect a leader per session through
+# Kubernetes Leases; the standby relays the leader's quotes, so clients may connect to
+# either pod. Credentials come from the Secret `tolmach-credentials` (create it yourself).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tolmach
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tolmach-leases
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tolmach-leases
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tolmach-leases
+subjects:
+  - kind: ServiceAccount
+    name: tolmach
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tolmach
+  labels: {app.kubernetes.io/name: tolmach}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: tolmach}
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: tolmach}
+    spec:
+      serviceAccountName: tolmach
+      terminationGracePeriodSeconds: 15
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app.kubernetes.io/name: tolmach}
+      containers:
+        - name: tolmach
+          image: ghcr.io/gecube/tolmach:latest
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/tolmach, readOnly: true}
+            - {name: credentials, mountPath: /var/run/secrets/tolmach, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: tolmach-config}
+        - name: credentials
+          secret: {secretName: tolmach-credentials}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tolmach
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: tolmach}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tolmach
+spec:
+  selector: {app.kubernetes.io/name: tolmach}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

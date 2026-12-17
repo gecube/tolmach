@@ -1,0 +1,21 @@
+[package]
+name = "tolmach-coord-k8s"
+version.workspace = true
+edition.workspace = true
+description = "Kubernetes Lease coordinator for tolmach replicas"
+license.workspace = true
+rust-version = "1.95"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+chrono = "0.4.46"
+k8s-openapi = { version = "0.29.0", features = ["latest"] }
+kube = { version = "5", default-features = false, features = ["aws-lc-rs", "client", "rustls-tls"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["time", "sync"] }
+tolmach-engine = { workspace = true }
+tracing = "0.1.45"

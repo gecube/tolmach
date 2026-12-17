@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tolmach-config
+data:
+  tolmach.toml: |
+    [server]
+    listen = "0.0.0.0:8080"
+    identity = "${POD_NAME}"
+    advertise = "${POD_IP}:8080"
+
+    [coordination]
+    mode = "kubernetes"
+    namespace = "${POD_NAMESPACE}"
+
+    [[session]]
+    name = "lmax-md"
+    venue = "lmax"
+    role = "market-data"
+    host = "fix-marketdata.london-demo.lmax.com"
+    port = 443
+    sender_comp_id = "${LMAX_USERNAME:-your-lmax-demo-user}"
+    target_comp_id = "LMXBDM"
+    symbols = ["EUR/USD"]
+    credentials.password = { file = "/var/run/secrets/tolmach/lmax-password" }
+
+    [[session]]
+    name = "binance-md"
+    venue = "binance"
+    role = "market-data"
+    host = "fix-md.testnet.binance.vision"
+    port = 9000
+    sender_comp_id = "auto"   # per-replica id, see the Binance plugin docs
+    target_comp_id = "SPOT"
+    symbols = ["BTC/USDT", "ETH/USDT"]
+    credentials.api_key = { file = "/var/run/secrets/tolmach/binance-api-key", last_token = true }
+    credentials.private_key_pem = { file = "/var/run/secrets/tolmach/binance-ed25519.pem" }

@@ -1,0 +1,19 @@
+[package]
+name = "tolmach-venue"
+version.workspace = true
+edition.workspace = true
+description = "The tolmach venue plugin contract and shared adapter helpers"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tolmach-fix = { workspace = true }
+tolmach-session = { workspace = true }
+tolmach-model = { workspace = true }
+thiserror = "2.0.21"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+serde = { version = "1.0.230", features = ["derive"] }
+rust_decimal = "1.43.0"

@@ -1,0 +1,32 @@
+[package]
+name = "tolmach-engine"
+version.workspace = true
+edition.workspace = true
+description = "tolmach runtime: session drivers, quote fan-out hub, replica coordination"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tolmach-fix = { workspace = true }
+tolmach-session = { workspace = true }
+tolmach-model = { workspace = true }
+tolmach-venue = { workspace = true }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12", "prefer-post-quantum"] }
+webpki-roots = "1.0.12"
+bytes = "1.12.2"
+tracing = "0.1.45"
+async-trait = "0.1.92"
+thiserror = "2.0.21"
+serde_json = "1.0.157"
+serde = { version = "1.0.230", features = ["derive"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+rust_decimal = "1.43.0"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
+async-trait = "0.1.92"

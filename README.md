@@ -1,0 +1,142 @@
+# tolmach
+
+FIX connectivity for trading platforms, in Rust.
+
+*Tolmach* (Russian *толмач*) is an interpreter. tolmach speaks each venue's FIX dialect
+on one side and a single, venue-neutral model on the other: quotes, books, orders,
+executions. It is a set of building blocks and a ready gateway made from them.
+
+> **Status: early prototype (0.1).** The architecture is settled and tested against live
+> venues; APIs will still change. Not yet published on crates.io.
+
+## What is inside
+
+| Crate | What it gives you |
+|---|---|
+| `tolmach-fix` | FIX tag=value codec. Zero-copy messages, streaming framer with resync, length-prefixed data fields. Tolerant where venues differ (zero-padded BodyLength, any SendingTime precision), strict where it matters (BodyLength and CheckSum). |
+| `tolmach-session` | The FIX session layer as a **sans-IO state machine**: logon/logout, heartbeats, test requests, gap detection, ResendRequest/GapFill, sequence resets, trading schedules with daily breaks. No sockets, no clock: every venue quirk and every production incident becomes a deterministic unit test. |
+| `tolmach-model` | Venue-neutral types: `Quote`, an L2 `Book`, `NewOrder`/`Execution`, an `OrderTracker`. |
+| `tolmach-venue` | The plugin contract: a venue supplies session parts (config, hooks, schedule) and adapters for market data and order entry. |
+| `tolmach-venue-binance`, `tolmach-venue-lmax` | Venue plugins. Your own venue is a crate implementing `Venue`, in or out of this tree. |
+| `tolmach-engine` | Runtime: session drivers with reconnect and schedules, a quote fan-out hub, replica coordination with fencing. |
+| `tolmach-coord-k8s` | Leader election on Kubernetes Leases; session state rides along, so no database. |
+| `tolmach-server` | The `tolmach` gateway: FIX sessions in, normalised quotes out over WebSocket to many clients. |
+
+## Quick start
+
+```sh
+cargo build --release -p tolmach-server
+cp examples/tolmach.example.toml tolmach.toml   # fill in your venue accounts
+./target/release/tolmach check -c tolmach.toml  # parse, load credentials, build sessions
+./target/release/tolmach serve -c tolmach.toml
+```
+
+Then open <http://localhost:8080/> for a live quote table, or from a terminal:
+
+```sh
+./target/release/tolmach watch ws://localhost:8080/ws            # every quote, with latency
+./target/release/tolmach watch ws://localhost:8080/ws --seconds 30 --quiet   # latency summary
+```
+
+Both bundled venues have free test environments: the
+[Binance Spot testnet](https://testnet.binance.vision/) (register an Ed25519 public key) and
+the LMAX Global demo (ask LMAX to enable FIX on a demo account).
+
+## WebSocket protocol
+
+```jsonc
+// client → server
+{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}   // "*" for everything
+{"op":"unsubscribe","keys":["binance:BTC/USDT"]}
+{"op":"list"}
+{"op":"ping","id":1}
+
+// server → client: the latest quote at once, then every update as it is decoded
+{"type":"quote","venue":"lmax","symbol":"EUR/USD","bid":"1.06767","bid_size":"150",
+ "ask":"1.06772","ask_size":"300","tradable":true,
+ "venue_time":"2026-12-17T04:34:33.957000Z","recv_time":"2026-12-17T04:34:34.686120Z","seq":42}
+{"type":"status","feed":{"session":"lmax-md","venue":"lmax","state":"live","role":"leader"}}
+```
+
+No polling and no batching timer: an update is pushed the moment it is decoded. Each update
+is serialised once and the same bytes go to every subscriber. A client that cannot keep up
+skips to the newest quote per instrument instead of slowing anyone else down.
+
+## Venue quirks handled
+
+| Venue | Quirk | Where |
+|---|---|---|
+| Binance | Logon signed with Ed25519 over `A|Sender|Target|Seq|SendingTime`; API key in 553; MessageHandling (25035) required | `BinanceHooks` |
+| Binance | ResendRequest not supported: gaps are accepted, the next book update supersedes | `GapPolicy::Accept` |
+| Binance | Zero-padded BodyLength (`9=0000113`), microsecond timestamps, custom tags | codec, adapter |
+| Binance | News (35=B) announces maintenance: reconnect before being cut off | `SessionHooks::inspect` |
+| Binance | SenderCompID `^[a-zA-Z0-9-_]{1,8}$`, blocked for 2×HeartBtInt after an unclean end: per-replica `auto` ids | `sender_comp_id` |
+| LMAX | 553/554 logon, ResetSeqNumFlag=Y on every logon | `LmaxHooks` |
+| LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); quantities in contracts | adapter |
+| any | Venue restarts sequence numbers at a daily break **without** ResetSeqNumFlag | `Schedule::resetting_at_break` |
+| any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | settle window + `PeerResendRequest` re-subscribe |
+
+## High availability without a database
+
+Run two replicas. Per FIX session, replicas elect one leader through a Kubernetes Lease
+(only one may log on: venues allow one session per CompID pair). The standby relays the
+leader's quotes, so clients may connect to either replica.
+
+* **Hang or crash** of the leader: it stops renewing; the standby takes over when the lease
+  expires (10 s by default) and logs on in well under a second.
+* **Planned handover** (rolling update, SIGTERM): the leader logs out and releases the lease;
+  the standby is live within about 1.5 s.
+* **Fencing**: a leader that cannot renew steps down and says Logout *before* its lease runs
+  out, and never writes to the venue after its own deadline. No split brain.
+* **Sequence numbers** survive a failover as *watermarks* stored with the lease — a lagging
+  `next_in` floor and a leading `next_out` ceiling — so the lease is written every few
+  seconds, not on every message. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Manifests: [`deploy/kubernetes`](deploy/kubernetes).
+
+## Performance
+
+Fan-out benchmark, one laptop running the server *and* all clients (14 cores, release build,
+real WebSocket connections): `cargo run --release -p tolmach-server --example fanout_bench`.
+
+| clients | quotes/s | messages/s to clients | delivered | p50 | p99 |
+|---|---|---|---|---|---|
+| 100 | 5,000 | 500 k | 100 % | 0.85 ms | 6 ms |
+| 1,000 | 200 | 200 k | 100 % | 9.7 ms | 48 ms |
+| 1,000 | 2,000 | 2 M | 100 % | ~20 ms | ~90 ms |
+| 5,000 | 100 | 500 k | 100 % | 35 ms | 105 ms |
+
+## Writing a venue plugin
+
+```rust
+use tolmach_venue::*;
+
+struct MyVenue;
+
+impl Venue for MyVenue {
+    fn id(&self) -> &'static str { "myvenue" }
+
+    fn session(&self, s: &SessionSettings) -> Result<SessionParts, VenueError> {
+        let mut config = SessionConfig::new("FIX.4.4", &s.sender_comp_id, &s.target_comp_id);
+        config.reset_on_logon = true;                     // data quirks
+        Ok(SessionParts {
+            config,
+            hooks: std::sync::Arc::new(MyHooks),          // code quirks: header, logon auth
+            schedule: Schedule::fx_week(),                // trading hours, resets
+            capabilities: Capabilities { concurrent_sessions: false, resend: true },
+        })
+    }
+
+    fn market_data(&self, s: &SessionSettings) -> Result<Box<dyn MarketDataAdapter>, VenueError> {
+        todo!("symbols in, MarketDataRequest out; W/X/Y in, MdEvent out")
+    }
+}
+```
+
+Plugins can live outside this repository; register them in your own binary alongside the
+bundled ones (see `crates/tolmach-server/src/main.rs`).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

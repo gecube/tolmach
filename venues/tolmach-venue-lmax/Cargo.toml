@@ -1,0 +1,18 @@
+[package]
+name = "tolmach-venue-lmax"
+version.workspace = true
+edition.workspace = true
+description = "LMAX Global FIX venue plugin for tolmach"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tolmach-venue = { workspace = true }
+tolmach-fix = { workspace = true }
+tolmach-session = { workspace = true }
+tolmach-model = { workspace = true }
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+rust_decimal = { version = "1.43.0", features = ["macros"] }

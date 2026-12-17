@@ -1,0 +1,42 @@
+# tolmach gateway configuration.
+# ${VAR} and ${VAR:-default} are expanded from the environment.
+# Credentials are never written here: each names a file or an environment variable.
+
+[server]
+listen = "0.0.0.0:8080"
+# identity = "${HOSTNAME}"        # replica name (defaults to the host name)
+# advertise = "${POD_IP}:8080"    # where standby replicas reach this one's feed
+
+[coordination]
+mode = "single"                   # or "kubernetes" (Leases; see deploy/kubernetes)
+
+# Binance Spot testnet market data. Register an Ed25519 public key at
+# https://testnet.binance.vision/ and store the API key and the private key in files.
+[[session]]
+name = "binance-md"
+venue = "binance"
+role = "market-data"
+host = "fix-md.testnet.binance.vision"
+port = 9000
+sender_comp_id = "auto"           # per-replica id, ^[a-zA-Z0-9-_]{1,8}$
+target_comp_id = "SPOT"
+symbols = ["BTC/USDT", "ETH/USDT"]
+credentials.api_key = { file = "~/.config/tolmach/binance-api-key" }
+credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
+# options.depth = "1"             # 1 = book ticker; >1 = price levels
+
+# LMAX Global demo market data (ask LMAX to enable FIX on your demo account).
+[[session]]
+name = "lmax-md"
+venue = "lmax"
+role = "market-data"
+host = "fix-marketdata.london-demo.lmax.com"
+port = 443
+sender_comp_id = "your-lmax-username"
+target_comp_id = "LMXBDM"
+symbols = ["EUR/USD"]
+credentials.password = { env = "LMAX_PASSWORD" }
+# More instruments: LMAX identifies them by SecurityID.
+# [[session.instruments]]
+# symbol = "GBP/USD"
+# security_id = "..."

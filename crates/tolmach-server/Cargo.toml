@@ -1,0 +1,47 @@
+[package]
+name = "tolmach-server"
+version.workspace = true
+edition.workspace = true
+description = "tolmach gateway: FIX sessions in, normalised quotes out over WebSocket"
+license.workspace = true
+rust-version = "1.95"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tolmach"
+path = "src/main.rs"
+
+[dependencies]
+tolmach-coord-k8s = { workspace = true, optional = true }
+tolmach-fix = { workspace = true }
+tolmach-session = { workspace = true }
+tolmach-model = { workspace = true }
+tolmach-venue = { workspace = true }
+tolmach-engine = { workspace = true }
+tolmach-venue-lmax = { workspace = true }
+tolmach-venue-binance = { workspace = true }
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
+futures-util = "0.3.34"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+anyhow = "1.0.105"
+tracing = "0.1.45"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+rust_decimal = "1.43.0"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[features]
+default = ["kubernetes"]
+kubernetes = ["dep:tolmach-coord-k8s"]

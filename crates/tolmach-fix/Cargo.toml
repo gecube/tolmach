@@ -1,0 +1,15 @@
+[package]
+name = "tolmach-fix"
+version.workspace = true
+edition.workspace = true
+description = "FIX tag=value codec: zero-copy messages, streaming framer, tolerant of venue dialects"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+thiserror = "2.0.21"
