@@ -93,6 +93,19 @@ Clients send `Authorization: Bearer <token>`; browsers, which cannot set headers
 WebSocket, offer the subprotocols `tolmach.v1, bearer.<token>`. Only hashes live in the
 config. Subscriptions outside a token's `allow` list come back as `denied`.
 
+## TLS
+
+```toml
+[server.tls]
+cert_file = "/var/run/secrets/tolmach-tls/tls.crt"   # re-read on change (cert-manager rotation)
+key_file  = "/var/run/secrets/tolmach-tls/tls.key"
+ca_file   = "/var/run/secrets/tolmach-tls/ca.crt"    # replicas trust each other by it
+peer_name = "tolmach.<namespace>.svc"                 # replicas dial pod IPs, verify this name
+```
+
+With TLS the gateway serves HTTPS and WSS only; standbys relay and forward over TLS too. The
+CLI takes `--ca-file` for a private CA: `tolmach watch wss://… --ca-file ca.crt`.
+
 ## Orders
 
 The gateway issues ClOrdIDs (16 characters, fit for every bundled venue), so clients sharing a

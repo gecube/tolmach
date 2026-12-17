@@ -54,6 +54,9 @@ enum Cmd {
         /// File with a bearer token (needed when the gateway uses tokens).
         #[arg(long, env = "TOLMACH_TOKEN_FILE")]
         token_file: Option<PathBuf>,
+        /// CA to verify a wss:// gateway by (default: the public web roots).
+        #[arg(long, env = "TOLMACH_CA_FILE")]
+        ca_file: Option<PathBuf>,
         /// Instrument keys (`venue:SYMBOL`), default all.
         #[arg(short, long)]
         keys: Vec<String>,
@@ -75,6 +78,9 @@ enum Cmd {
         url: String,
         #[arg(long, env = "TOLMACH_TOKEN_FILE")]
         token_file: PathBuf,
+        /// CA to verify a wss:// gateway by (default: the public web roots).
+        #[arg(long, env = "TOLMACH_CA_FILE")]
+        ca_file: Option<PathBuf>,
         #[command(subcommand)]
         cmd: OrderCmd,
         /// Seconds to wait for venue answers.
@@ -149,7 +155,9 @@ async fn run(cli: Cli, reg: Registry) -> Result<()> {
             init_tracing(false);
             check(Config::load(&config)?, &reg)
         }
-        Cmd::Watch { url, token_file, keys, seconds, quiet } => watch_cmd(url, token_file, keys, seconds, quiet).await,
+        Cmd::Watch { url, token_file, ca_file, keys, seconds, quiet } => {
+            watch_cmd(url, token_file, ca_file, keys, seconds, quiet).await
+        }
         Cmd::Token { cmd: TokenCmd::New } => {
             let (token, hash) = auth::new_token();
             println!("token:  {token}");
@@ -157,7 +165,7 @@ async fn run(cli: Cli, reg: Registry) -> Result<()> {
             eprintln!("Give the token to the client; put only the sha256 in [[auth.token]].");
             Ok(())
         }
-        Cmd::Order { url, token_file, cmd, wait } => order_cmd(url, token_file, cmd, wait).await,
+        Cmd::Order { url, token_file, ca_file, cmd, wait } => order_cmd(url, token_file, ca_file, cmd, wait).await,
     }
 }
 
@@ -289,6 +297,16 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
         }
     };
     let router = tolmach_engine::OrderRouter::new(store, &cfg.identity());
+    // Replicas talk TLS to each other when the server does, verifying the service name.
+    let peer_tls = match &cfg.server.tls {
+        Some(t) => {
+            if cfg.coordination.mode == CoordinationMode::Kubernetes && t.peer_name.is_none() {
+                bail!("server.tls.peer_name is needed with Kubernetes coordination: replicas verify each other by it");
+            }
+            Some(crate::tls::ClientTls::new(t.ca_file.as_deref(), t.peer_name.clone())?)
+        }
+        None => None,
+    };
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut statuses = Vec::new();
     let mut wire = Vec::new();
@@ -340,6 +358,7 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
                     router.clone(),
                     cfg.server.advertise.clone(),
                     relay_token.clone(),
+                    peer_tls.clone(),
                     stop_rx.clone(),
                 );
                 router.set_forwarder(&s.venue, f);
@@ -353,6 +372,7 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
                 hub.clone(),
                 cfg.server.advertise.clone(),
                 relay_token.clone(),
+                peer_tls.clone(),
                 stop_rx.clone(),
             )));
         }
@@ -372,13 +392,19 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
     state.serving.store(true, Ordering::Release);
     let app = ws::router(state.clone());
     let mut stop_for_http = stop_rx.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_for_http.changed().await;
-            })
-            .await
-    });
+    let server = match &cfg.server.tls {
+        Some(t) => {
+            info!("serving HTTPS/WSS");
+            tokio::spawn(crate::tls::serve_tls(listener, app, crate::tls::server_config(t)?, stop_rx.clone()))
+        }
+        None => tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_for_http.changed().await;
+                })
+                .await;
+        }),
+    };
     shutdown_signal().await;
     info!("shutting down: logging out of venues");
     state.serving.store(false, Ordering::Release);
@@ -406,24 +432,24 @@ async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
-async fn connect(
-    url: &str,
-    token_file: Option<&PathBuf>,
-) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let mut req = url.into_client_request()?;
-    if let Some(f) = token_file {
-        let t = std::fs::read_to_string(f).with_context(|| format!("token file {}", f.display()))?;
-        req.headers_mut().insert("authorization", format!("Bearer {}", t.trim()).parse()?);
-    }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.with_context(|| format!("connecting to {url}"))?;
-    Ok(ws)
+async fn connect(url: &str, token_file: Option<&PathBuf>, ca_file: Option<&PathBuf>) -> Result<crate::tls::Ws> {
+    let token = match token_file {
+        Some(f) => {
+            Some(std::fs::read_to_string(f).with_context(|| format!("token file {}", f.display()))?.trim().to_string())
+        }
+        None => None,
+    };
+    let tls = match ca_file {
+        Some(f) => Some(crate::tls::ClientTls::new(Some(&f.display().to_string()), None)?),
+        None => None,
+    };
+    crate::tls::connect(url, token.as_deref(), tls.as_ref()).await.with_context(|| format!("connecting to {url}"))
 }
 
-async fn order_cmd(url: String, token_file: PathBuf, cmd: OrderCmd, wait: u64) -> Result<()> {
+async fn order_cmd(url: String, token_file: PathBuf, ca_file: Option<PathBuf>, cmd: OrderCmd, wait: u64) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    let mut ws = connect(&url, Some(&token_file)).await?;
+    let mut ws = connect(&url, Some(&token_file), ca_file.as_ref()).await?;
     let (op, client_id) = match cmd {
         OrderCmd::Place { client_id, venue, symbol, side, qty, r#type, price, tif } => (
             serde_json::json!({"op":"place","client_id":client_id,"venue":venue,"symbol":symbol,"side":side,
@@ -457,13 +483,14 @@ async fn order_cmd(url: String, token_file: PathBuf, cmd: OrderCmd, wait: u64) -
 async fn watch_cmd(
     url: String,
     token_file: Option<PathBuf>,
+    ca_file: Option<PathBuf>,
     keys: Vec<String>,
     seconds: Option<u64>,
     quiet: bool,
 ) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    let mut ws = connect(&url, token_file.as_ref()).await?;
+    let mut ws = connect(&url, token_file.as_ref(), ca_file.as_ref()).await?;
     let keys = if keys.is_empty() { vec!["*".to_string()] } else { keys };
     ws.send(Message::Text(serde_json::json!({"op":"subscribe","keys":keys}).to_string().into())).await?;
     let deadline = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));

@@ -7,6 +7,12 @@ listen = "0.0.0.0:8080"
 # identity = "${HOSTNAME}"        # replica name (defaults to the host name)
 # advertise = "${POD_IP}:8080"    # where standby replicas reach this one's feed
 
+# [server.tls]                    # HTTPS/WSS; replicas talk TLS to each other
+# cert_file = "/var/run/secrets/tolmach-tls/tls.crt"
+# key_file = "/var/run/secrets/tolmach-tls/tls.key"
+# ca_file = "/var/run/secrets/tolmach-tls/ca.crt"
+# peer_name = "tolmach.<namespace>.svc"
+
 [coordination]
 mode = "single"                   # or "kubernetes" (Leases; see deploy/kubernetes)
 

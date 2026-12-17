@@ -52,6 +52,7 @@ pub async fn run(
     hub: Arc<Hub>,
     me: Option<String>,
     token: Option<String>,
+    tls: Option<crate::tls::ClientTls>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -71,24 +72,11 @@ pub async fn run(
                 }
             }
         };
-        let url = format!("ws://{target}/ws");
+        let url = format!("{}://{target}/ws", if tls.is_some() { "wss" } else { "ws" });
         info!(%session, %url, "relaying from leader");
-        let mut req = match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
-        {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(%url, error = %e, "bad relay url");
-                return;
-            }
-        };
-        if let Some(t) = &token
-            && let Ok(v) = format!("Bearer {t}").parse()
-        {
-            req.headers_mut().insert("authorization", v);
-        }
-        match tokio_tungstenite::connect_async(req).await {
+        match crate::tls::connect(&url, token.as_deref(), tls.as_ref()).await {
             Err(e) => warn!(%session, %url, error = %e, "relay connect failed"),
-            Ok((mut ws, _)) => {
+            Ok(mut ws) => {
                 let sub = serde_json::json!({"op":"subscribe","keys": keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()});
                 if ws.send(Message::Text(sub.to_string().into())).await.is_ok() {
                     let status_live = |live: bool| FeedStatus {

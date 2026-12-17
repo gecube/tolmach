@@ -17,7 +17,6 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tolmach_engine::{OrderError, OrderForwarder, OrderRouter, Placed, ReplicaRole, SessionStatus};
 use tolmach_model::order::{NewOrder, OrderStatus};
 use tracing::{info, warn};
@@ -38,6 +37,7 @@ impl WsForwarder {
         router: Arc<OrderRouter>,
         me: Option<String>,
         token: Option<String>,
+        tls: Option<crate::tls::ClientTls>,
         shutdown: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let f = Arc::new(Self {
@@ -47,7 +47,7 @@ impl WsForwarder {
             next: AtomicU64::new(1),
             timeout: Duration::from_secs(5),
         });
-        tokio::spawn(f.clone().run(status, router, me, token, shutdown));
+        tokio::spawn(f.clone().run(status, router, me, token, tls, shutdown));
         f
     }
 
@@ -57,6 +57,7 @@ impl WsForwarder {
         router: Arc<OrderRouter>,
         me: Option<String>,
         token: Option<String>,
+        tls: Option<crate::tls::ClientTls>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         loop {
@@ -76,22 +77,10 @@ impl WsForwarder {
                     }
                 }
             };
-            let url = format!("ws://{target}/ws");
-            let mut req = match url.as_str().into_client_request() {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(%url, error = %e, "bad forwarding url");
-                    return;
-                }
-            };
-            if let Some(t) = &token
-                && let Ok(v) = format!("Bearer {t}").parse()
-            {
-                req.headers_mut().insert("authorization", v);
-            }
-            match tokio_tungstenite::connect_async(req).await {
+            let url = format!("{}://{target}/ws", if tls.is_some() { "wss" } else { "ws" });
+            match crate::tls::connect(&url, token.as_deref(), tls.as_ref()).await {
                 Err(e) => warn!(venue = %self.venue, %url, error = %e, "order forwarding: cannot reach the leader"),
-                Ok((mut ws, _)) => {
+                Ok(mut ws) => {
                     info!(venue = %self.venue, %url, "forwarding orders to the leader");
                     let feed = serde_json::json!({"op":"order_feed","venue":self.venue});
                     let (tx, mut rx) = mpsc::channel::<String>(256);

@@ -42,6 +42,8 @@ pub struct ServerConfig {
     pub client_lag: usize,
     /// Token a standby presents to the leader when relaying (needed with `auth.mode = "tokens"`).
     pub relay_token_file: Option<String>,
+    /// Serve HTTPS/WSS, and talk TLS to other replicas.
+    pub tls: Option<crate::tls::TlsSettings>,
 }
 
 impl Default for ServerConfig {
@@ -52,6 +54,7 @@ impl Default for ServerConfig {
             advertise: None,
             client_lag: default_lag(),
             relay_token_file: None,
+            tls: None,
         }
     }
 }

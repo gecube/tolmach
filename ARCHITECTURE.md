@@ -173,6 +173,13 @@ state), and reconciliation after a GapFill covered orders, need durable order st
   cancelled — the status request corrected it. Venues without OrderStatusRequest over FIX
   provide a `Reconciler` instead: Binance queries its signed REST endpoint (`rest_url`).
 
+## TLS
+
+The listener serves HTTPS/WSS with a certificate it re-reads when the files change (cert-manager
+rotation needs no restart). Replicas reach each other by pod IP, which no certificate names, so
+they verify the certificate against `peer_name` — the Service name the certificate is issued
+for — and trust `ca_file`. Plain HTTP is not served when TLS is on.
+
 ## Authentication
 
 Bearer tokens, compared by SHA-256; the config holds hashes or paths to Secret files. Each token
