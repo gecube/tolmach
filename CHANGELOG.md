@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 — 2026-12-17
+
+- **Book levels in quotes.** `Quote` carries `bids` and `asks` (best first) when a venue sends
+  depth; `Level` gains `min_size` (MinQty, 110), `quote_ref` (QuoteEntryID, 299) and a per-level
+  `tradable` (QuoteCondition `B`). The WebSocket protocol adds `bids`/`asks` arrays; the flat
+  `bid`/`ask` fields stay. Relays between replicas carry the levels unchanged.
+- The `subscribed` reply echoes the subscribe's `req_id`, so a client can match the reply to
+  its request (all-or-none subscriptions on the client side).
+- Breaking: `Level` is no longer `Copy`; `util::quote_from_book` takes the depth to publish.
+- Also in this release (after 0.1.0's tag): TLS listener and TLS between replicas, sessions that
+  can be configured but disabled.
+
 ## 0.1.0 — 2026-12-17
 
 First release. Early: the architecture is settled and tested against live venues; APIs will
