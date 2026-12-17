@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-17
 
 - **`tolmach view`**: a read-only web client of a running gateway. It subscribes with a token,
   keeps the latest quote per instrument and status per feed, and serves the live page to
