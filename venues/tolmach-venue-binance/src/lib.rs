@@ -362,9 +362,10 @@ impl MarketDataAdapter for BinanceMd {
         let entries = util::md_entries(msg);
         let Some(symbol) = self.symbol_of(msg, &entries) else { return Vec::new() };
         let venue_time = msg.get(tags::SENDING_TIME).and_then(tolmach_fix::parse_utc_timestamp);
-        let (bid, ask) = if self.depth <= 1 {
+        let key = InstrumentKey { venue: self.venue.clone(), symbol: symbol.clone() };
+        if self.depth <= 1 {
             // Book ticker: every entry replaces its side's best level.
-            let top = self.tops.entry(symbol.clone()).or_default();
+            let top = self.tops.entry(symbol).or_default();
             if msg.msg_type() == "W" {
                 *top = TopOfBook::default();
             }
@@ -377,20 +378,28 @@ impl MarketDataAdapter for BinanceMd {
                     }
                 }
             }
-            (top.bid, top.ask)
-        } else {
-            let book = self.books.entry(symbol.clone()).or_default();
-            util::apply_entries(book, msg.msg_type(), &entries);
-            (book.best_bid(), book.best_ask())
-        };
-        vec![MdEvent::Quote(Quote {
-            key: InstrumentKey { venue: self.venue.clone(), symbol },
-            bid,
-            ask,
-            tradable: true,
+            return vec![MdEvent::Quote(Quote {
+                key,
+                bid: top.bid.clone(),
+                ask: top.ask.clone(),
+                bids: vec![],
+                asks: vec![],
+                tradable: true,
+                venue_time,
+                recv_time,
+            })];
+        }
+        let book = self.books.entry(symbol.clone()).or_default();
+        util::apply_entries(book, msg.msg_type(), &entries);
+        vec![MdEvent::Quote(util::quote_from_book(
+            &self.venue,
+            &symbol,
+            book,
+            self.depth as usize,
+            true,
             venue_time,
             recv_time,
-        })]
+        ))]
     }
 
     fn reset(&mut self) {
@@ -548,14 +557,14 @@ mod tests {
             e => panic!("{e:?}"),
         };
         assert_eq!(q1.key.symbol, Symbol::new("BTC/USDT"));
-        assert_eq!(q1.bid.unwrap().price, dec!(44131.32));
-        assert_eq!(q1.ask.unwrap().price, dec!(44131.33));
+        assert_eq!(q1.bid.as_ref().unwrap().price, dec!(44131.32));
+        assert_eq!(q1.ask.as_ref().unwrap().price, dec!(44131.33));
         let q2 = match &md.on_message(&x, now)[0] {
             MdEvent::Quote(q) => q.clone(),
             e => panic!("{e:?}"),
         };
-        assert_eq!(q2.bid.unwrap().price, dec!(44131.32), "bid untouched");
-        assert_eq!(q2.ask.unwrap().price, dec!(44131.34), "ask replaced, not added as a level");
+        assert_eq!(q2.bid.as_ref().unwrap().price, dec!(44131.32), "bid untouched");
+        assert_eq!(q2.ask.as_ref().unwrap().price, dec!(44131.34), "ask replaced, not added as a level");
         assert_eq!(q2.venue_time.unwrap().timestamp_subsec_micros(), 865_588);
     }
 
@@ -682,6 +691,6 @@ mod tests {
         );
         md.on_message(&w, now);
         let MdEvent::Quote(q) = &md.on_message(&x, now)[0] else { panic!() };
-        assert_eq!(q.ask.unwrap().price, dec!(102));
+        assert_eq!(q.ask.as_ref().unwrap().price, dec!(102));
     }
 }

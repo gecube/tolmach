@@ -207,7 +207,15 @@ impl MarketDataAdapter for LmaxMd {
             .or_else(|| msg.get(tags::SENDING_TIME).and_then(tolmach_fix::parse_utc_timestamp));
         let book = self.books.entry(symbol.clone()).or_default();
         util::apply_entries(book, msg.msg_type(), &entries);
-        vec![MdEvent::Quote(util::quote_from_book(&self.venue, &symbol, book, true, venue_time, recv_time))]
+        vec![MdEvent::Quote(util::quote_from_book(
+            &self.venue,
+            &symbol,
+            book,
+            self.depth as usize,
+            true,
+            venue_time,
+            recv_time,
+        ))]
     }
 
     fn reset(&mut self) {
@@ -348,8 +356,8 @@ mod tests {
         );
         let MdEvent::Quote(q) = &md.on_message(&w, Utc::now())[0] else { panic!() };
         assert_eq!(q.key.symbol, Symbol::new("EUR/USD"));
-        assert_eq!((q.bid.unwrap().price, q.bid.unwrap().size), (dec!(1.06767), Some(dec!(150))));
-        assert_eq!(q.ask.unwrap().price, dec!(1.06772));
+        assert_eq!((q.bid.as_ref().unwrap().price, q.bid.as_ref().unwrap().size), (dec!(1.06767), Some(dec!(150))));
+        assert_eq!(q.ask.as_ref().unwrap().price, dec!(1.06772));
         assert_eq!(q.venue_time.unwrap().to_rfc3339(), "2026-12-17T04:34:33.957+00:00", "MDEntryTime, not SendingTime");
     }
 

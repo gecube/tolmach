@@ -76,7 +76,7 @@ impl MarketDataAdapter for TestMd {
         let mut book = tolmach_model::book::Book::new();
         util::apply_entries(&mut book, "W", &util::md_entries(msg));
         let sym = Symbol::new(msg.get(55).unwrap());
-        vec![MdEvent::Quote(util::quote_from_book(&self.venue, &sym, &book, true, None, recv_time))]
+        vec![MdEvent::Quote(util::quote_from_book(&self.venue, &sym, &book, 1, true, None, recv_time))]
     }
     fn reset(&mut self) {
         self.ids.clear();

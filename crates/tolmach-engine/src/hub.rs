@@ -40,6 +40,11 @@ struct QuoteJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     ask_size: Option<String>,
     tradable: bool,
+    /// Depth, best first: `{"price","size","min_size","quote_ref","tradable"}` per level.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    bids: &'a [tolmach_model::md::Level],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    asks: &'a [tolmach_model::md::Level],
     #[serde(skip_serializing_if = "Option::is_none")]
     venue_time: Option<String>,
     recv_time: String,
@@ -52,11 +57,13 @@ pub fn quote_json(q: &Quote, seq: u64) -> Bytes {
         kind: "quote",
         venue: q.key.venue.as_str(),
         symbol: q.key.symbol.as_str(),
-        bid: q.bid.map(|l| l.price.to_string()),
-        bid_size: q.bid.and_then(|l| l.size).map(|s| s.to_string()),
-        ask: q.ask.map(|l| l.price.to_string()),
-        ask_size: q.ask.and_then(|l| l.size).map(|s| s.to_string()),
+        bid: q.bid.as_ref().map(|l| l.price.to_string()),
+        bid_size: q.bid.as_ref().and_then(|l| l.size).map(|s| s.to_string()),
+        ask: q.ask.as_ref().map(|l| l.price.to_string()),
+        ask_size: q.ask.as_ref().and_then(|l| l.size).map(|s| s.to_string()),
         tradable: q.tradable,
+        bids: &q.bids,
+        asks: &q.asks,
         venue_time: q.venue_time.map(ts),
         recv_time: ts(q.recv_time),
         seq,
@@ -187,12 +194,33 @@ mod tests {
     fn q(px: i64) -> Quote {
         Quote {
             key: InstrumentKey::new("lmax", "EUR/USD"),
-            bid: Some(Level { price: Decimal::new(px, 5), size: None }),
+            bid: Some(Level::new(Decimal::new(px, 5), None)),
             ask: None,
+            bids: vec![],
+            asks: vec![],
             tradable: true,
             venue_time: None,
             recv_time: Utc::now(),
         }
+    }
+
+    #[test]
+    fn depth_and_level_details_are_serialised() {
+        let mut lvl = Level::new(Decimal::new(108540, 5), Some(Decimal::new(1_000_000, 0)));
+        lvl.min_size = Some(Decimal::new(1000, 0));
+        lvl.quote_ref = Some("B0".into());
+        let mut b = lvl.clone();
+        b.tradable = false;
+        b.quote_ref = Some("B1".into());
+        let quote =
+            Quote::from_depth(InstrumentKey::new("integral", "EUR/USD"), vec![lvl, b], vec![], true, None, Utc::now());
+        let v: serde_json::Value = serde_json::from_slice(&quote_json(&quote, 7)).unwrap();
+        assert_eq!(v["bid"], "1.08540");
+        assert_eq!(v["bids"][0]["min_size"], "1000");
+        assert_eq!(v["bids"][0]["quote_ref"], "B0");
+        assert!(v["bids"][0].get("tradable").is_none(), "tradable is the default");
+        assert_eq!(v["bids"][1]["tradable"], false);
+        assert!(v.get("asks").is_none(), "empty sides are left out");
     }
 
     #[tokio::test]
@@ -203,7 +231,7 @@ mod tests {
         let (latest, mut rx) = hub.subscribe(&InstrumentKey::new("lmax", "EUR/USD")).unwrap();
         assert!(std::str::from_utf8(&latest.unwrap().json).unwrap().contains(r#""bid":"1.06767""#));
         hub.publish(q(106768));
-        assert_eq!(rx.recv().await.unwrap().quote.bid.unwrap().price, Decimal::new(106768, 5));
+        assert_eq!(rx.recv().await.unwrap().quote.bid.as_ref().unwrap().price, Decimal::new(106768, 5));
         assert!(hub.subscribe(&InstrumentKey::new("lmax", "XAU/USD")).is_none());
     }
 
@@ -218,7 +246,7 @@ mod tests {
         assert!(matches!(rx.recv().await, Err(broadcast::error::RecvError::Lagged(_))));
         // After the lag the subscriber reads the newest updates; the hub never waited.
         let latest = hub.latest(&InstrumentKey::new("lmax", "EUR/USD")).unwrap();
-        assert_eq!(latest.quote.bid.unwrap().price, Decimal::new(100099, 5));
+        assert_eq!(latest.quote.bid.as_ref().unwrap().price, Decimal::new(100099, 5));
         assert_eq!(hub.published_total(), 100);
     }
 }

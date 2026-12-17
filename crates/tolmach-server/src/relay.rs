@@ -28,6 +28,10 @@ struct QuoteWire {
     ask: Option<rust_decimal::Decimal>,
     ask_size: Option<rust_decimal::Decimal>,
     tradable: bool,
+    #[serde(default)]
+    bids: Vec<Level>,
+    #[serde(default)]
+    asks: Vec<Level>,
     venue_time: Option<chrono::DateTime<chrono::Utc>>,
     recv_time: chrono::DateTime<chrono::Utc>,
 }
@@ -36,8 +40,11 @@ impl QuoteWire {
     fn into_quote(self) -> Quote {
         Quote {
             key: InstrumentKey { venue: VenueId(self.venue), symbol: Symbol(self.symbol) },
-            bid: self.bid.map(|price| Level { price, size: self.bid_size }),
-            ask: self.ask.map(|price| Level { price, size: self.ask_size }),
+            // The best levels come with their details from the depth when it is there.
+            bid: self.bids.first().cloned().or_else(|| self.bid.map(|price| Level::new(price, self.bid_size))),
+            ask: self.asks.first().cloned().or_else(|| self.ask.map(|price| Level::new(price, self.ask_size))),
+            bids: self.bids,
+            asks: self.asks,
             tradable: self.tradable,
             venue_time: self.venue_time,
             // Keep the leader's decode time: clients measure the real path.

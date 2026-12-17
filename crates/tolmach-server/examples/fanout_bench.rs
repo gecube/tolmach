@@ -104,8 +104,10 @@ async fn main() {
         let k = &keys[(i as usize) % instruments];
         hub.publish(Quote {
             key: k.clone(),
-            bid: Some(Level { price: Decimal::new(106_700 + (i % 100) as i64, 5), size: Some(Decimal::ONE) }),
-            ask: Some(Level { price: Decimal::new(106_800, 5), size: Some(Decimal::ONE) }),
+            bid: Some(Level::new(Decimal::new(106_700 + (i % 100) as i64, 5), Some(Decimal::ONE))),
+            ask: Some(Level::new(Decimal::new(106_800, 5), Some(Decimal::ONE))),
+            bids: vec![],
+            asks: vec![],
             tradable: true,
             venue_time: None,
             recv_time: Utc::now(),

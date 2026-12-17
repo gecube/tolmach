@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "venues/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
@@ -13,15 +13,15 @@ repository = "https://github.com/gecube/tolmach"
 readme = "README.md"
 
 [workspace.dependencies]
-tolmach-fix = { path = "crates/tolmach-fix", version = "0.1.0" }
-tolmach-session = { path = "crates/tolmach-session", version = "0.1.0" }
-tolmach-model = { path = "crates/tolmach-model", version = "0.1.0" }
-tolmach-venue = { path = "crates/tolmach-venue", version = "0.1.0" }
-tolmach-engine = { path = "crates/tolmach-engine", version = "0.1.0" }
-tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s", version = "0.1.0" }
-tolmach-store-pg = { path = "crates/tolmach-store-pg", version = "0.1.0" }
-tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax", version = "0.1.0" }
-tolmach-venue-binance = { path = "venues/tolmach-venue-binance", version = "0.1.0" }
+tolmach-fix = { path = "crates/tolmach-fix", version = "0.2.0" }
+tolmach-session = { path = "crates/tolmach-session", version = "0.2.0" }
+tolmach-model = { path = "crates/tolmach-model", version = "0.2.0" }
+tolmach-venue = { path = "crates/tolmach-venue", version = "0.2.0" }
+tolmach-engine = { path = "crates/tolmach-engine", version = "0.2.0" }
+tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s", version = "0.2.0" }
+tolmach-store-pg = { path = "crates/tolmach-store-pg", version = "0.2.0" }
+tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax", version = "0.2.0" }
+tolmach-venue-binance = { path = "venues/tolmach-venue-binance", version = "0.2.0" }
 
 [profile.release]
 lto = "thin"

@@ -22,6 +22,10 @@ pub struct MdEntry {
     pub condition: Option<String>,
     pub symbol: Option<String>,
     pub entry_time: Option<DateTime<Utc>>,
+    /// MinQty (110).
+    pub min_size: Option<rust_decimal::Decimal>,
+    /// QuoteEntryID (299).
+    pub quote_ref: Option<String>,
 }
 
 /// Reads the MD entries of a W (delimiter 269) or X (delimiter 279) message.
@@ -45,6 +49,8 @@ pub fn md_entries(msg: &Message) -> Vec<MdEntry> {
                 action: g.get(tags::MD_UPDATE_ACTION).and_then(|a| a.chars().next()),
                 condition: g.get(tags::QUOTE_CONDITION).map(str::to_string),
                 symbol: g.get(tags::SYMBOL).map(str::to_string),
+                min_size: decimal(g.get(tags::MIN_QTY)),
+                quote_ref: g.get(tags::QUOTE_ENTRY_ID).map(str::to_string),
                 entry_time: match (date, time) {
                     (Some(d), Some(t)) => Some(d.and_time(t).and_utc()),
                     _ => None,
@@ -72,22 +78,55 @@ pub fn apply_entries(book: &mut Book, msg_type: &str, entries: &[MdEntry]) {
     }
 }
 
+/// A quote from a book: the best levels, and `depth` levels per side when `depth > 1`.
 pub fn quote_from_book(
     venue: &VenueId,
     symbol: &Symbol,
     book: &Book,
+    depth: usize,
     tradable: bool,
     venue_time: Option<DateTime<Utc>>,
     recv_time: DateTime<Utc>,
 ) -> Quote {
+    let key = InstrumentKey { venue: venue.clone(), symbol: symbol.clone() };
+    if depth > 1 {
+        let (bids, asks) = book.depth(depth);
+        return Quote::from_depth(key, bids, asks, tradable, venue_time, recv_time);
+    }
     Quote {
-        key: InstrumentKey { venue: venue.clone(), symbol: symbol.clone() },
+        key,
         bid: book.best_bid(),
         ask: book.best_ask(),
+        bids: vec![],
+        asks: vec![],
         tradable,
         venue_time,
         recv_time,
     }
+}
+
+/// The levels of one side from a full refresh, best first, keeping each entry's MinQty,
+/// QuoteEntryID and QuoteCondition (`B` is not tradable). Entries without a price are skipped.
+pub fn levels_from_entries(entries: &[MdEntry], side: BookSide) -> Vec<Level> {
+    let mut v: Vec<Level> = entries
+        .iter()
+        .filter(|e| e.side == Some(side))
+        .filter_map(|e| {
+            let price = e.price.filter(|p| !p.is_zero())?;
+            Some(Level {
+                price,
+                size: e.size,
+                min_size: e.min_size,
+                quote_ref: e.quote_ref.clone(),
+                tradable: e.condition.as_deref().unwrap_or("A") != "B",
+            })
+        })
+        .collect();
+    match side {
+        BookSide::Bid => v.sort_by_key(|l| std::cmp::Reverse(l.price)),
+        BookSide::Ask => v.sort_by_key(|l| l.price),
+    }
+    v
 }
 
 /// Top of book kept side by side, for "book ticker" feeds where each update replaces a
@@ -100,7 +139,7 @@ pub struct TopOfBook {
 
 impl TopOfBook {
     pub fn set(&mut self, side: BookSide, price: Option<rust_decimal::Decimal>, size: Option<rust_decimal::Decimal>) {
-        let lvl = price.filter(|p| !p.is_zero()).map(|price| Level { price, size });
+        let lvl = price.filter(|p| !p.is_zero()).map(|price| Level::new(price, size));
         match side {
             BookSide::Bid => self.bid = lvl,
             BookSide::Ask => self.ask = lvl,

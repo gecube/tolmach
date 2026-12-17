@@ -59,6 +59,7 @@ pub const MD_ENTRY_DATE: Tag = 272;
 pub const QUOTE_CONDITION: Tag = 276;
 pub const MD_ENTRY_ORIGINATOR: Tag = 282;
 pub const QUOTE_ENTRY_ID: Tag = 299;
+pub const MIN_QTY: Tag = 110;
 pub const MD_REQ_REJ_REASON: Tag = 281;
 pub const CURRENCY: Tag = 15;
 pub const FUT_SETT_DATE: Tag = 541;

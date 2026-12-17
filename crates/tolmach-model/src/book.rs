@@ -62,17 +62,17 @@ impl Book {
     }
 
     pub fn best_bid(&self) -> Option<Level> {
-        self.bids.iter().next_back().map(|(p, s)| Level { price: *p, size: Some(*s) })
+        self.bids.iter().next_back().map(|(p, s)| Level::new(*p, Some(*s)))
     }
 
     pub fn best_ask(&self) -> Option<Level> {
-        self.asks.iter().next().map(|(p, s)| Level { price: *p, size: Some(*s) })
+        self.asks.iter().next().map(|(p, s)| Level::new(*p, Some(*s)))
     }
 
     /// Up to `n` levels per side, best first.
     pub fn depth(&self, n: usize) -> (Vec<Level>, Vec<Level>) {
-        let bids = self.bids.iter().rev().take(n).map(|(p, s)| Level { price: *p, size: Some(*s) }).collect();
-        let asks = self.asks.iter().take(n).map(|(p, s)| Level { price: *p, size: Some(*s) }).collect();
+        let bids = self.bids.iter().rev().take(n).map(|(p, s)| Level::new(*p, Some(*s))).collect();
+        let asks = self.asks.iter().take(n).map(|(p, s)| Level::new(*p, Some(*s))).collect();
         (bids, asks)
     }
 
