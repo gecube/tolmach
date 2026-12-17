@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 tolmach-coord-k8s = { workspace = true, optional = true }
+tolmach-store-pg = { workspace = true, optional = true }
 tolmach-fix = { workspace = true }
 tolmach-session = { workspace = true }
 tolmach-model = { workspace = true }
@@ -45,7 +46,9 @@ sha2 = "0.11.3"
 getrandom = "0.4.4"
 base64 = "0.23.1"
 thiserror = "2.0.21"
+async-trait = "0.1.92"
 
 [features]
-default = ["kubernetes"]
+default = ["kubernetes", "postgres"]
 kubernetes = ["dep:tolmach-coord-k8s"]
+postgres = ["dep:tolmach-store-pg"]

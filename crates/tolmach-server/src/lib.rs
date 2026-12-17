@@ -3,5 +3,6 @@
 
 pub mod auth;
 pub mod config;
+pub mod forward;
 pub mod relay;
 pub mod ws;

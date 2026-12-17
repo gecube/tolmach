@@ -307,6 +307,8 @@ impl OrderAdapter for BinanceOrders {
     }
 
     fn cancel(&mut self, c: &CancelOrder, _now: DateTime<Utc>) -> Result<OutMsg, VenueError> {
+        // A replica that took over may cancel orders it never placed: learn the name here too.
+        self.by_wire.entry(wire_symbol(&self.symbols, &c.symbol)).or_insert_with(|| c.symbol.clone());
         let mut m = OutMsg::new("F").with(tags::CL_ORD_ID, &c.cl_ord_id).with(tags::ORIG_CL_ORD_ID, &c.orig_cl_ord_id);
         if let Some(id) = &c.order_id {
             m.push(tags::ORDER_ID, id);
@@ -321,12 +323,11 @@ impl OrderAdapter for BinanceOrders {
             "8" => {
                 let mut e = util::execution(&self.venue, msg, symbol)?;
                 // Binance sends CumQuoteQty (25017) instead of AvgPx.
-                if e.avg_px.is_none() {
-                    if let (Some(quote), Some(cum)) = (tolmach_venue::decimal(msg.get(25017)), e.cum_qty) {
-                        if !cum.is_zero() {
-                            e.avg_px = Some((quote / cum).normalize());
-                        }
-                    }
+                if e.avg_px.is_none()
+                    && let (Some(quote), Some(cum)) = (tolmach_venue::decimal(msg.get(25017)), e.cum_qty)
+                    && !cum.is_zero()
+                {
+                    e.avg_px = Some((quote / cum).normalize());
                 }
                 if let Some(code) = msg.get(25016) {
                     e.text = Some(format!("{} ({code})", e.text.unwrap_or_default()));

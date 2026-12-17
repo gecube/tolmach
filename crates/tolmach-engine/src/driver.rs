@@ -70,6 +70,11 @@ pub struct SessionStatus {
 pub enum OrderCommand {
     New(NewOrder),
     Cancel(CancelOrder),
+    /// Ask the venue for an order's current state (reconciliation after a failover).
+    Status {
+        order: NewOrder,
+        order_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -511,10 +516,14 @@ impl SessionDriver {
                         let msg = match &cmd {
                             OrderCommand::New(o) => oe.new_order(o, Utc::now()).map_err(|e| (Some(o.cl_ord_id.clone()), e)),
                             OrderCommand::Cancel(c) => oe.cancel(c, Utc::now()).map_err(|e| (Some(c.cl_ord_id.clone()), e)),
+                            OrderCommand::Status { order, order_id } => oe.status_request(order, order_id.as_deref()).map_err(|e| (None, e)),
                         };
+                        let is_status = matches!(cmd, OrderCommand::Status { .. });
                         match msg {
                             Ok(m) if session.is_ready() => out.extend(session.send_app(m, Now::system()).unwrap_or_default()),
+                            Ok(_) if is_status => {}
                             Ok(_) => { let _ = self.order_events.send(reject(&cmd, "session not ready")); }
+                            Err((_, e)) if is_status => debug!(session = %self.spec.name, error = %e, "no order status request on this venue"),
                             Err((id, e)) => { let _ = self.order_events.send(OrderEvent::Rejected { cl_ord_id: id, text: e.to_string() }); }
                         }
                     }
@@ -592,10 +601,10 @@ impl SessionDriver {
                             }
                         }
                     }
-                    if let Some(oe) = oe.as_mut() {
-                        if let Some(ev) = oe.on_message(&msg) {
-                            let _ = self.order_events.send(ev);
-                        }
+                    if let Some(oe) = oe.as_mut()
+                        && let Some(ev) = oe.on_message(&msg)
+                    {
+                        let _ = self.order_events.send(ev);
                     }
                 }
                 Output::Event(e) => {
@@ -611,11 +620,11 @@ impl SessionDriver {
                         }
                         SessionEvent::PeerResendRequest { begin, end, lost_app_seqs } if !lost_app_seqs.is_empty() => {
                             warn!(session = %self.spec.name, begin, end, lost = lost_app_seqs.len(), "venue missed our messages; re-issuing subscriptions");
-                            if let Some(md) = md.as_mut() {
-                                if let Ok(reqs) = md.resubscribe_all() {
-                                    for r in reqs {
-                                        queue.extend(session.send_app(r, Now::system()).unwrap_or_default());
-                                    }
+                            if let Some(md) = md.as_mut()
+                                && let Ok(reqs) = md.resubscribe_all()
+                            {
+                                for r in reqs {
+                                    queue.extend(session.send_app(r, Now::system()).unwrap_or_default());
                                 }
                             }
                         }
@@ -643,10 +652,8 @@ impl SessionDriver {
                 }
             }
         }
-        if wrote {
-            if let Err(e) = wr.flush().await {
-                return Some(ConnEnd::Disconnected(format!("flush: {e}")));
-            }
+        if wrote && let Err(e) = wr.flush().await {
+            return Some(ConnEnd::Disconnected(format!("flush: {e}")));
         }
         if session.state() == State::Disconnected {
             return Some(ConnEnd::Disconnected("session closed".into()));
@@ -659,6 +666,7 @@ fn reject(cmd: &OrderCommand, text: &str) -> OrderEvent {
     let id = match cmd {
         OrderCommand::New(o) => o.cl_ord_id.clone(),
         OrderCommand::Cancel(c) => c.cl_ord_id.clone(),
+        OrderCommand::Status { order, .. } => order.cl_ord_id.clone(),
     };
     OrderEvent::Rejected { cl_ord_id: Some(id), text: text.into() }
 }

@@ -52,6 +52,10 @@ pub struct TokenConfig {
     /// Venues this token may place and cancel orders on.
     #[serde(default)]
     pub orders: Vec<String>,
+    /// Replica-to-replica token: may act on behalf of other owners and receive the order
+    /// feed. Give it only to the relay.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,11 +85,17 @@ pub struct Principal {
     pub name: String,
     allow: Vec<Pattern>,
     orders: Vec<String>,
+    pub internal: bool,
 }
 
 impl Principal {
     pub fn anonymous() -> Arc<Self> {
-        Arc::new(Self { name: "anonymous".into(), allow: vec![Pattern { venue: None, symbol: None }], orders: vec![] })
+        Arc::new(Self {
+            name: "anonymous".into(),
+            allow: vec![Pattern { venue: None, symbol: None }],
+            orders: vec![],
+            internal: false,
+        })
     }
     pub fn can_read(&self, k: &InstrumentKey) -> bool {
         self.allow.iter().any(|p| p.matches(k))
@@ -152,7 +162,7 @@ impl Authenticator {
                 _ => bail!("token {}: set exactly one of sha256 or file", t.name),
             };
             let allow = t.allow.iter().map(|p| Pattern::parse(p)).collect::<Result<Vec<_>>>()?;
-            let p = Arc::new(Principal { name: t.name.clone(), allow, orders: t.orders.clone() });
+            let p = Arc::new(Principal { name: t.name.clone(), allow, orders: t.orders.clone(), internal: t.internal });
             if by_hash.insert(hash, p).is_some() {
                 bail!("token {} duplicates another token", t.name);
             }
@@ -205,6 +215,7 @@ mod tests {
                 file: None,
                 allow: vec!["lmax:*".into(), "binance:BTC/USDT".into()],
                 orders: vec!["binance".into()],
+                internal: false,
             }],
         };
         (Authenticator::from_config(&cfg).unwrap(), token)

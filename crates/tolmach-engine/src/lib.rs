@@ -13,10 +13,12 @@ pub mod coord;
 pub mod driver;
 pub mod hub;
 pub mod orders;
+pub mod store;
 pub mod transport;
 
 pub use coord::{Coordinator, LeaseState, LocalCoordinator};
 pub use driver::{OrderCommand, Role as ReplicaRole, SessionDriver, SessionSpec, SessionStatus};
 pub use hub::{Hub, QuoteUpdate};
-pub use orders::{OrderRouter, OrderUpdate, Placed};
+pub use orders::{OrderError, OrderForwarder, OrderRouter, OrderUpdate, Placed};
+pub use store::{MemoryOrderStore, OrderRecord, OrderStore};
 pub use transport::Endpoint;

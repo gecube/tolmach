@@ -147,15 +147,27 @@ state), and reconciliation after a GapFill covered orders, need durable order st
   a failover, which is worse than a clear refusal.
 * Executions, cancel rejects and venue rejects are matched back by ClOrdID (or OrigClOrdID for
   cancels) and published to the owner only.
-* State lives in `OrderTracker`, in memory. Next: a durable order store, order forwarding from
-  standby replicas to the leader, and reconciliation (order status requests) after a failover
-  or a GapFill that covered orders.
+* State lives in an `OrderStore`: `MemoryOrderStore` for one process, `PgOrderStore`
+  (`tolmach-store-pg`) when orders must survive restarts and failovers. The store enforces
+  `(owner, client_id)` uniqueness itself, so racing replicas cannot both place a request.
+  Execution reports are applied monotonically (filled quantity never goes down, a final state
+  stays final) and every report is kept in `tolmach_execution` for audit.
+* A standby replica forwards order requests to the leader of the venue's order session
+  (`WsForwarder`): one WebSocket per order session, authenticated with the relay token, which
+  must be `internal` (it may act `on_behalf_of` an owner and receive the order feed). The
+  leader feeds back only updates it produced itself, per venue, so two replicas leading
+  different sessions cannot loop updates between them.
+* Reconciliation: when a replica becomes the ready leader of an order session, it sends an
+  OrderStatusRequest for every open order in the store. This matters: the LMAX demo cancels open
+  orders when a session logs out, so after a handover the store said "new" while the venue had
+  cancelled — the status request corrected it. Venues without OrderStatusRequest over FIX
+  (Binance) keep their last known state until the next execution report.
 
 ## Authentication
 
 Bearer tokens, compared by SHA-256; the config holds hashes or paths to Secret files. Each token
-carries instrument patterns (`*`, `venue:*`, `venue:SYMBOL`, `*:SYMBOL`) and the venues it may
-trade on. Browsers present the token as a WebSocket subprotocol (`bearer.<token>`) next to
+carries instrument patterns (`*`, `venue:*`, `venue:SYMBOL`, `*:SYMBOL`), the venues it may
+trade on, and whether it is `internal` (replica-to-replica only). Browsers present the token as a WebSocket subprotocol (`bearer.<token>`) next to
 `tolmach.v1`, which the server selects. Standby replicas use `server.relay_token_file` when they
 relay from the leader.
 
@@ -184,8 +196,8 @@ relay from the leader.
 
 ## Roadmap
 
-* A durable order store; standbys forwarding order requests to the leader; reconciliation
-  after failover.
+* TLS to Postgres; reconciliation for venues without FIX status requests (Binance: REST or
+  drop copy); cancel-on-disconnect policy per venue made explicit in configuration.
 * Hot-hot replicas for venues that allow concurrent sessions (Binance): zero-gap failover.
 * Make-before-break reconnect on venue maintenance notices.
 * Short-lived signed tokens (JWT/PASETO) next to static tokens; mTLS.

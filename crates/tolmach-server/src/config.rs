@@ -22,6 +22,8 @@ pub struct Config {
     pub coordination: CoordinationConfig,
     #[serde(default)]
     pub auth: crate::auth::AuthConfig,
+    #[serde(default)]
+    pub orders: OrdersConfig,
     #[serde(rename = "session", default)]
     pub sessions: Vec<SessionConfig>,
 }
@@ -59,6 +61,25 @@ fn default_listen() -> String {
 }
 fn default_lag() -> usize {
     256
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    /// In process: idempotency and state for this replica's lifetime.
+    #[default]
+    Memory,
+    /// Postgres: orders survive restarts and failovers (`tolmach-store-pg`).
+    Postgres,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrdersConfig {
+    #[serde(default)]
+    pub store: StoreKind,
+    /// `postgres://user:pass@host:5432/db`, from a file or an environment variable.
+    pub postgres_url: Option<SecretSource>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]

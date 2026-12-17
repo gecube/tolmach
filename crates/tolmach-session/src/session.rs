@@ -437,12 +437,11 @@ impl Session {
     pub fn on_message(&mut self, msg: Message, now: Now) -> Vec<Output> {
         let Some(c) = self.conn.as_mut() else { return Vec::new() };
         c.last_recv = now.mono;
-        if msg.msg_type() == "0" {
-            if let (Some((id, _)), Some(got)) = (&c.test_req, msg.get(tags::TEST_REQ_ID)) {
-                if id == got {
-                    c.test_req = None;
-                }
-            }
+        if msg.msg_type() == "0"
+            && let (Some((id, _)), Some(got)) = (&c.test_req, msg.get(tags::TEST_REQ_ID))
+            && id == got
+        {
+            c.test_req = None;
         }
         // Any inbound traffic proves liveness for the TestRequest we may have sent.
         if c.test_req.is_some() && msg.msg_type() != "0" {
@@ -647,10 +646,10 @@ impl Session {
             }
             "4" => {
                 // GapFill in order (Reset mode is handled before sequence checks).
-                if let Some(n) = msg.get_u64(tags::NEW_SEQ_NO) {
-                    if n > self.seq.next_in {
-                        self.seq.next_in = n;
-                    }
+                if let Some(n) = msg.get_u64(tags::NEW_SEQ_NO)
+                    && n > self.seq.next_in
+                {
+                    self.seq.next_in = n;
                 }
             }
             "5" => {
@@ -714,17 +713,18 @@ impl Session {
 
     fn send(&mut self, msg: OutMsg, now: Now) {
         let seq = self.seq.next_out;
-        if let Some(ceiling) = self.out_ceiling {
-            if seq >= ceiling && msg.msg_type != "A" {
-                if let Some(c) = self.conn.as_mut() {
-                    c.held.push_back(msg);
-                    if !c.ceiling_reported {
-                        c.ceiling_reported = true;
-                        self.event(SessionEvent::OutCeilingReached { next_out: seq });
-                    }
+        if let Some(ceiling) = self.out_ceiling
+            && seq >= ceiling
+            && msg.msg_type != "A"
+        {
+            if let Some(c) = self.conn.as_mut() {
+                c.held.push_back(msg);
+                if !c.ceiling_reported {
+                    c.ceiling_reported = true;
+                    self.event(SessionEvent::OutCeilingReached { next_out: seq });
                 }
-                return;
             }
+            return;
         }
         self.seq.next_out += 1;
         self.send_with_seq(msg, seq, false, now);
@@ -773,10 +773,10 @@ impl Session {
             return;
         }
         self.state = State::Disconnected;
-        if let Some(c) = self.conn.take() {
-            if !c.pending_app.is_empty() {
-                self.event(SessionEvent::DroppedPending { count: c.pending_app.len() });
-            }
+        if let Some(c) = self.conn.take()
+            && !c.pending_app.is_empty()
+        {
+            self.event(SessionEvent::DroppedPending { count: c.pending_app.len() });
         }
         self.out.push(Output::Disconnect { reason: reason.to_string() });
     }

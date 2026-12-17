@@ -12,7 +12,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with: {components: rustfmt}
       - run: cargo fmt --all --check
@@ -20,7 +20,7 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with: {components: clippy}
       - uses: Swatinem/rust-cache@v2
@@ -32,22 +32,38 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
   msrv-core:
-    name: MSRV 1.85 (all but kube-based crates)
+    name: MSRV 1.88 (all but kube-based crates)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p tolmach-fix -p tolmach-session -p tolmach-model -p tolmach-venue -p tolmach-venue-binance -p tolmach-venue-lmax -p tolmach-engine
+      - run: cargo check --locked -p tolmach-fix -p tolmach-session -p tolmach-model -p tolmach-venue -p tolmach-venue-binance -p tolmach-venue-lmax -p tolmach-engine -p tolmach-store-pg
+
+  postgres-store:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_USER: tolmach, POSTGRES_PASSWORD: tolmach, POSTGRES_DB: tolmach}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    env:
+      TOLMACH_TEST_PG_DSN: postgres://tolmach:tolmach@127.0.0.1:5432/tolmach
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p tolmach-store-pg
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker build -t tolmach:ci .

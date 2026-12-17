@@ -152,10 +152,10 @@ impl Schedule {
                 return false;
             }
         }
-        if let Some(b) = &self.daily_break {
-            if self.break_around(b, t).is_some() {
-                return false;
-            }
+        if let Some(b) = &self.daily_break
+            && self.break_around(b, t).is_some()
+        {
+            return false;
         }
         true
     }
@@ -178,12 +178,11 @@ impl Schedule {
         if self.is_open(t) {
             return t;
         }
-        if let Some(b) = &self.daily_break {
-            if let Some((_, end)) = self.break_around(b, t) {
-                if self.is_open(end) {
-                    return end;
-                }
-            }
+        if let Some(b) = &self.daily_break
+            && let Some((_, end)) = self.break_around(b, t)
+            && self.is_open(end)
+        {
+            return end;
         }
         if let Some(w) = &self.weekly {
             let today = self.local_date(t);

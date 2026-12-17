@@ -6,7 +6,7 @@
 //! tolmach watch  ws://host:8080/ws   print quotes and measure end-to-end latency
 //! ```
 
-use tolmach_server::{auth, config, relay, ws};
+use tolmach_server::{auth, config, forward, relay, ws};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -237,7 +237,36 @@ async fn serve(cfg: Config) -> Result<()> {
         ),
         None => None,
     };
-    let router = tolmach_engine::OrderRouter::new();
+    let store: Arc<dyn tolmach_engine::OrderStore> = match cfg.orders.store {
+        config::StoreKind::Memory => Arc::new(tolmach_engine::MemoryOrderStore::new()),
+        config::StoreKind::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let url = cfg
+                    .orders
+                    .postgres_url
+                    .as_ref()
+                    .context("orders.store = \"postgres\" needs orders.postgres_url")?
+                    .load()?;
+                // The database may start after us (a fresh cluster, a restart): retry for a minute.
+                let mut attempt = 0u32;
+                loop {
+                    match tolmach_store_pg::PgOrderStore::connect(url.expose()).await {
+                        Ok(s) => break Arc::new(s),
+                        Err(e) if attempt < 30 => {
+                            attempt += 1;
+                            tracing::warn!(error = %e, attempt, "order store not reachable yet");
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        Err(e) => return Err(e).context("connecting to the order store"),
+                    }
+                }
+            }
+            #[cfg(not(feature = "postgres"))]
+            bail!("this build has no Postgres support (feature `postgres`)")
+        }
+    };
+    let router = tolmach_engine::OrderRouter::new(store, &cfg.identity());
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut statuses = Vec::new();
     let mut tasks = Vec::new();
@@ -254,6 +283,17 @@ async fn serve(cfg: Config) -> Result<()> {
         statuses.push(handle.status.clone());
         if let Some(tx) = handle.orders.clone() {
             router.attach(&s.venue, tx, handle.order_events.subscribe(), handle.status.clone());
+            if cfg.coordination.mode == CoordinationMode::Kubernetes {
+                let f = forward::WsForwarder::start(
+                    &s.venue,
+                    handle.status.clone(),
+                    router.clone(),
+                    cfg.server.advertise.clone(),
+                    relay_token.clone(),
+                    stop_rx.clone(),
+                );
+                router.set_forwarder(&s.venue, f);
+            }
         }
         tasks.push(tokio::spawn(driver.run(stop_rx.clone())));
         if cfg.coordination.mode == CoordinationMode::Kubernetes && s.role == Role::MarketData {

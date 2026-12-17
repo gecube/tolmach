@@ -1,0 +1,41 @@
+# A single-pod Postgres for demos and kind clusters only: no persistence, no replication.
+# In production use an operator (e.g. CloudNativePG) and point orders.postgres_url at it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tolmach-pg
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: tolmach-pg}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: tolmach-pg}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - {name: POSTGRES_USER, value: tolmach}
+            - {name: POSTGRES_DB, value: tolmach}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: tolmach-pg, key: password}}
+          ports:
+            - {name: pg, containerPort: 5432}
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "tolmach"]}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tolmach-pg
+spec:
+  selector: {app.kubernetes.io/name: tolmach-pg}
+  ports:
+    - {name: pg, port: 5432, targetPort: pg}

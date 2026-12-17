@@ -19,7 +19,8 @@ executions. It is a set of building blocks and a ready gateway made from them.
 | `tolmach-venue` | The plugin contract: a venue supplies session parts (config, hooks, schedule) and adapters for market data and order entry. |
 | `tolmach-venue-binance`, `tolmach-venue-lmax` | Venue plugins. Your own venue is a crate implementing `Venue`, in or out of this tree. |
 | `tolmach-engine` | Runtime: session drivers with reconnect and schedules, a quote fan-out hub, replica coordination with fencing. |
-| `tolmach-coord-k8s` | Leader election on Kubernetes Leases; session state rides along, so no database. |
+| `tolmach-coord-k8s` | Leader election on Kubernetes Leases; session state rides along, so quotes need no database. |
+| `tolmach-store-pg` | Postgres order store: orders survive failover, idempotency enforced by the database. |
 | `tolmach-server` | The `tolmach` gateway: FIX sessions in, normalised quotes out over WebSocket to many clients. |
 
 ## Quick start
@@ -100,10 +101,16 @@ tolmach order --token-file desk.token cancel --client-id c1
 tolmach order --token-file desk.token list
 ```
 
+With two replicas, a client may send orders to either one: the replica that leads the venue's
+order session places them, the other forwards them there and relays the executions back. With
+`orders.store = "postgres"` orders survive a failover, and the new leader reconciles: it asks
+the venue for the status of every open order (where the venue supports OrderStatusRequest).
+
 Tested live: limit, cancel and market fill on the Binance Spot testnet; limit, venue reject
-(`OUTSIDE_ALLOWED_PRICE_RANGE`) and cancel on the LMAX demo. Order state is in memory for
-now: orders are accepted only by the replica leading the venue's order session, and a
-failover forgets open orders until a durable order store lands (see the roadmap).
+(`OUTSIDE_ALLOWED_PRICE_RANGE`) and cancel on the LMAX demo; and in a kind cluster, orders
+placed through the standby, the leader stopped, the Binance order cancelled by the new leader
+from Postgres, and the LMAX order reconciled — LMAX had cancelled it on the old session's
+Logout, and the new leader learnt that from the venue.
 
 ## Venue quirks handled
 
@@ -118,6 +125,7 @@ failover forgets open orders until a durable order store lands (see the roadmap)
 | LMAX | 553/554 logon, ResetSeqNumFlag=Y on every logon | `LmaxHooks` |
 | LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); the 17 majors built in; quantities in contracts; no SecurityListRequest | adapter |
 | LMAX | Limit prices far from the market are refused (`OUTSIDE_ALLOWED_PRICE_RANGE`) | passed through as `rejected` |
+| LMAX | Open orders are cancelled when the session logs out (demo); OrderStatusRequest refuses OrderID (37); its answer carries LMAX's ClOrdID in 11 and ours in 41 | reconciliation, `status_request` |
 | any | Venue restarts sequence numbers at a daily break **without** ResetSeqNumFlag | `Schedule::resetting_at_break` |
 | any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | settle window + `PeerResendRequest` re-subscribe |
 
@@ -136,8 +144,11 @@ leader's quotes, so clients may connect to either replica.
 * **Sequence numbers** survive a failover as *watermarks* stored with the lease — a lagging
   `next_in` floor and a leading `next_out` ceiling — so the lease is written every few
   seconds, not on every message. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
+* **Orders** live in Postgres when configured; replicas forward order requests to the leader
+  of the venue's order session over an internal, token-authenticated WebSocket.
 
-Manifests: [`deploy/kubernetes`](deploy/kubernetes).
+Manifests: [`deploy/kubernetes`](deploy/kubernetes) (with a throwaway Postgres for demos;
+use an operator such as CloudNativePG in production).
 
 ## Performance
 

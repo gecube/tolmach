@@ -154,6 +154,11 @@ pub trait MarketDataAdapter: Send {
 pub trait OrderAdapter: Send {
     fn new_order(&mut self, o: &NewOrder, now: DateTime<Utc>) -> Result<OutMsg, VenueError>;
     fn cancel(&mut self, c: &CancelOrder, now: DateTime<Utc>) -> Result<OutMsg, VenueError>;
+    /// OrderStatusRequest (35=H) for an order, used to reconcile after a failover. The venue
+    /// answers with an ExecutionReport (ExecType I). Venues without it return `Unsupported`.
+    fn status_request(&mut self, _o: &NewOrder, _venue_order_id: Option<&str>) -> Result<OutMsg, VenueError> {
+        Err(VenueError::Unsupported("order status request"))
+    }
     fn on_message(&mut self, msg: &Message) -> Option<OrderEvent>;
 }
 

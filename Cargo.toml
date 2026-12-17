@@ -6,7 +6,7 @@ members = ["crates/*", "venues/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88"
 keywords = ["fix", "trading", "fix-protocol", "fintech", "market-data"]
 categories = ["finance", "network-programming"]
 repository = "https://github.com/gecube/tolmach"
@@ -18,6 +18,7 @@ tolmach-model = { path = "crates/tolmach-model" }
 tolmach-venue = { path = "crates/tolmach-venue" }
 tolmach-engine = { path = "crates/tolmach-engine" }
 tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s" }
+tolmach-store-pg = { path = "crates/tolmach-store-pg" }
 tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax" }
 tolmach-venue-binance = { path = "venues/tolmach-venue-binance" }
 

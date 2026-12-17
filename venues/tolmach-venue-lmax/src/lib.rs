@@ -270,6 +270,18 @@ impl OrderAdapter for LmaxOrders {
             .with(tags::ORDER_QTY, c.qty))
     }
 
+    /// OrderStatusRequest by ClOrdID. LMAX refuses OrderID (37) here with a session Reject
+    /// (UnknownTag), so it is left out; the answer is an ExecutionReport with ExecType I,
+    /// LMAX's own ClOrdID in 11 and ours in OrigClOrdID (41).
+    fn status_request(&mut self, o: &NewOrder, _venue_order_id: Option<&str>) -> Result<OutMsg, VenueError> {
+        let sec = self.ids.get(&o.symbol).ok_or_else(|| VenueError::UnknownInstrument(o.symbol.to_string()))?;
+        Ok(OutMsg::new("H")
+            .with(tags::CL_ORD_ID, &o.cl_ord_id)
+            .with(tags::SECURITY_ID, sec)
+            .with(tags::SECURITY_ID_SOURCE, 8)
+            .with(tags::SIDE, util::fix_side(o.side)))
+    }
+
     fn on_message(&mut self, msg: &Message) -> Option<OrderEvent> {
         let symbol = msg.get(tags::SECURITY_ID).and_then(|id| self.by_id.get(id).cloned());
         match msg.msg_type() {
@@ -339,6 +351,36 @@ mod tests {
         assert_eq!((q.bid.unwrap().price, q.bid.unwrap().size), (dec!(1.06767), Some(dec!(150))));
         assert_eq!(q.ask.unwrap().price, dec!(1.06772));
         assert_eq!(q.venue_time.unwrap().to_rfc3339(), "2026-12-17T04:34:33.957+00:00", "MDEntryTime, not SendingTime");
+    }
+
+    /// The demo's answer to a status request after it cancelled the order on logout.
+    #[test]
+    fn status_request_and_its_answer() {
+        let mut oe = Lmax.orders(&settings()).unwrap();
+        let o = NewOrder {
+            venue: VenueId::new("lmax"),
+            cl_ord_id: "eb000w7woisg5fy9".into(),
+            symbol: Symbol::new("EUR/USD"),
+            side: tolmach_model::order::Side::Buy,
+            qty: dec!(0.1),
+            ord_type: OrdType::Limit,
+            price: Some(dec!(1.05)),
+            tif: TimeInForce::Gtc,
+            account: None,
+        };
+        let h = oe.status_request(&o, Some("AAAESQAAAABshaX6")).unwrap();
+        assert!(h.get(37).is_none(), "LMAX rejects OrderID in 35=H");
+        let er = message_from_pipes(
+            "8=FIX.4.4|35=8|49=LMXBD|56=gecube|34=3|52=20261217-06:17:42.905|1=1667753256|11=L_XNs+EU11111|41=eb000w7woisg5fy9|48=4001|22=8|54=1|37=AAAESQAAAABshaX6|59=1|44=1.05|40=2|60=20261217-06:16:44.112|6=0|17=0|527=0|39=4|150=I|14=0|151=0|38=0.1|",
+        );
+        match oe.on_message(&er) {
+            Some(OrderEvent::Execution(e)) => {
+                assert_eq!(e.status, tolmach_model::order::OrderStatus::Canceled);
+                assert_eq!(e.orig_cl_ord_id.as_deref(), Some("eb000w7woisg5fy9"), "ours is in 41");
+                assert_eq!(e.symbol, Some(Symbol::new("EUR/USD")));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -197,10 +197,10 @@ impl Coordinator for MemoryMember {
     }
     async fn release(&self, lease: &str) -> Result<(), CoordError> {
         let mut m = self.cluster.leases.lock().unwrap();
-        if let Some(r) = m.get_mut(lease) {
-            if r.holder == self.identity {
-                r.renewed = Instant::now() - self.timing.duration * 2;
-            }
+        if let Some(r) = m.get_mut(lease)
+            && r.holder == self.identity
+        {
+            r.renewed = Instant::now() - self.timing.duration * 2;
         }
         Ok(())
     }

@@ -188,6 +188,9 @@ struct Op {
     price: Option<Decimal>,
     tif: Option<TimeInForce>,
     account: Option<String>,
+    // replica-to-replica forwarding (internal tokens only)
+    on_behalf_of: Option<String>,
+    req_id: Option<u64>,
 }
 
 fn parse_key(k: &str) -> Option<InstrumentKey> {
@@ -231,8 +234,25 @@ fn new_order(op: &Op) -> Result<(String, NewOrder), String> {
     ))
 }
 
-async fn handle_op(st: &AppState, p: &Principal, op: Op, streams: &mut QuoteStreams) -> Vec<Message> {
+async fn handle_op(
+    st: &AppState,
+    p: &Principal,
+    op: Op,
+    streams: &mut QuoteStreams,
+    feeds: &mut std::collections::HashSet<String>,
+) -> Vec<Message> {
     let mut out = Vec::new();
+    // Order operations act for the token's own name, or, for an internal (replica) token,
+    // for the owner the forwarding replica names.
+    let owner = match (&op.on_behalf_of, p.internal) {
+        (Some(o), true) => o.clone(),
+        (Some(_), false) => {
+            out.push(json(serde_json::json!({"type":"error","op":op.op,"req_id":op.req_id,"error":"on_behalf_of needs an internal token"})));
+            return out;
+        }
+        (None, _) => p.name.clone(),
+    };
+    let req_id = op.req_id;
     match op.op.as_str() {
         "subscribe" => {
             let mut keys: Vec<InstrumentKey> = Vec::new();
@@ -280,20 +300,20 @@ async fn handle_op(st: &AppState, p: &Principal, op: Op, streams: &mut QuoteStre
         }))),
         "place" => {
             let err = |client_id: &Option<String>, e: String| {
-                json(serde_json::json!({"type":"error","op":"place","client_id":client_id,"error":e}))
+                json(serde_json::json!({"type":"error","op":"place","req_id":req_id,"client_id":client_id,"error":e}))
             };
             match new_order(&op) {
                 Err(e) => out.push(err(&op.client_id, e)),
-                Ok((_, o)) if !p.can_trade(o.venue.as_str()) => {
+                Ok((_, o)) if !p.internal && !p.can_trade(o.venue.as_str()) => {
                     out.push(err(&op.client_id, format!("token {} may not trade on {}", p.name, o.venue)))
                 }
-                Ok((client_id, o)) => match st.orders.place(&p.name, &client_id, o).await {
+                Ok((client_id, o)) => match st.orders.place(&owner, &client_id, o).await {
                     Ok(Placed::Sent { cl_ord_id }) => {
-                        info!(owner = %p.name, %client_id, %cl_ord_id, "order sent");
-                        out.push(json(serde_json::json!({"type":"ack","op":"place","client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":false})))
+                        info!(%owner, %client_id, %cl_ord_id, via = %p.name, "order sent");
+                        out.push(json(serde_json::json!({"type":"ack","op":"place","req_id":req_id,"client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":false})))
                     }
                     Ok(Placed::Duplicate { cl_ord_id, status }) => out.push(json(serde_json::json!({
-                        "type":"ack","op":"place","client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":true,"status":status
+                        "type":"ack","op":"place","req_id":req_id,"client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":true,"status":status
                     }))),
                     Err(e) => out.push(err(&Some(client_id), e.to_string())),
                 },
@@ -301,19 +321,26 @@ async fn handle_op(st: &AppState, p: &Principal, op: Op, streams: &mut QuoteStre
         }
         "cancel" => {
             let Some(client_id) = op.client_id.clone() else {
-                out.push(json(serde_json::json!({"type":"error","op":"cancel","error":"missing client_id"})));
+                out.push(json(
+                    serde_json::json!({"type":"error","op":"cancel","req_id":req_id,"error":"missing client_id"}),
+                ));
                 return out;
             };
-            match st.orders.cancel(&p.name, &client_id).await {
-                Ok(id) => {
-                    out.push(json(serde_json::json!({"type":"ack","op":"cancel","client_id":client_id,"cl_ord_id":id})))
-                }
+            match st.orders.cancel(&owner, &client_id).await {
+                Ok(id) => out.push(json(
+                    serde_json::json!({"type":"ack","op":"cancel","req_id":req_id,"client_id":client_id,"cl_ord_id":id}),
+                )),
                 Err(e) => out.push(json(
-                    serde_json::json!({"type":"error","op":"cancel","client_id":client_id,"error":e.to_string()}),
+                    serde_json::json!({"type":"error","op":"cancel","req_id":req_id,"client_id":client_id,"error":e.to_string()}),
                 )),
             }
         }
-        "orders" => out.push(json(serde_json::json!({"type":"orders","orders":st.orders.orders_of(&p.name)}))),
+        "orders" => out.push(json(serde_json::json!({"type":"orders","orders":st.orders.orders_of(&owner).await}))),
+        "order_feed" if p.internal => {
+            // A standby replica wants this replica's own order updates for one venue.
+            feeds.insert(op.venue.clone().unwrap_or_else(|| "*".into()));
+            out.push(json(serde_json::json!({"type":"ack","op":"order_feed","req_id":req_id})));
+        }
         other => out.push(json(serde_json::json!({"type":"error","error":format!("unknown op {other}")}))),
     }
     out
@@ -325,6 +352,7 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
     st.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
     let (mut tx, mut rx) = socket.split();
     let mut streams: QuoteStreams = StreamMap::new();
+    let mut feeds = std::collections::HashSet::new();
     let mut status_rx = st.hub.status();
     let mut order_rx = st.orders.subscribe();
     let mut ok = true;
@@ -340,7 +368,7 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
                     continue;
                 };
                 let replies = match serde_json::from_str::<Op>(t.as_str()) {
-                    Ok(op) => handle_op(&st, &p, op, &mut streams).await,
+                    Ok(op) => handle_op(&st, &p, op, &mut streams, &mut feeds).await,
                     Err(e) => vec![json(serde_json::json!({"type":"error","error":e.to_string()}))],
                 };
                 for r in replies {
@@ -375,6 +403,15 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
             u = order_rx.recv() => {
                 match u {
                     Ok(u) if u.owner == p.name => ok = tx.send(text(&u.json)).await.is_ok(),
+                    Ok(u) if u.local && (feeds.contains(&u.venue) || feeds.contains("*")) => {
+                        let wrapped = format!(
+                            r#"{{"type":"order_feed","owner":{},"venue":{},"update":{}}}"#,
+                            serde_json::Value::String(u.owner.clone()),
+                            serde_json::Value::String(u.venue.clone()),
+                            String::from_utf8_lossy(&u.json)
+                        );
+                        ok = tx.send(Message::Text(wrapped.into())).await.is_ok();
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         ok = tx.send(json(serde_json::json!({"type":"error","error":format!("missed {n} order updates; send {{\"op\":\"orders\"}}")}))).await.is_ok();
