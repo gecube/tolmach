@@ -8,12 +8,17 @@
   body { font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 24px; color: #1d1d1f; background: #fbfbfd; }
   h1 { font-size: 18px; margin: 0 0 4px; }
   .muted { color: #6e6e73; }
-  table { border-collapse: collapse; margin-top: 16px; min-width: 720px; }
+  table { border-collapse: collapse; margin-top: 16px; min-width: 820px; }
   th, td { padding: 6px 12px; text-align: right; border-bottom: 1px solid #e5e5ea; }
   th:first-child, td:first-child { text-align: left; }
   td.up { color: #1a7f37; } td.down { color: #c62828; }
+  td.up::after { content: " ▲"; font-size: 10px; } td.down::after { content: " ▼"; font-size: 10px; }
+  tr.stale td { color: #aeaeb2; }
+  tr.stale td.up::after, tr.stale td.down::after { content: ""; }
+  tr.indicative td { font-style: italic; color: #8e8e93; }
   .feeds span { display: inline-block; margin-right: 12px; }
   .live { color: #1a7f37; } .dead { color: #c62828; }
+  .legend { margin-top: 12px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -21,43 +26,91 @@
 <div class="muted">Live quotes over WebSocket. Every update is pushed as it is decoded.</div>
 <div class="feeds" id="feeds"></div>
 <table>
-  <thead><tr><th>instrument</th><th>bid</th><th>ask</th><th>bid size</th><th>ask size</th><th>venue → tolmach</th><th>updates</th></tr></thead>
+  <thead><tr><th>instrument</th><th>bid</th><th>ask</th><th>bid size</th><th>ask size</th><th>venue → tolmach</th><th>age</th><th>updates</th></tr></thead>
   <tbody id="rows"></tbody>
 </table>
+<div class="legend muted">
+  ▲/▼ green or red: the last change of that price went up or down. Grey row: its venue's feed is not live
+  (or this page lost the gateway), so the price may be out of date. Italic: the venue marks the price
+  indicative, not tradable. Age: time since the last update; a quiet book is not a stale one.
+</div>
 <script>
 const rows = new Map(), feeds = new Map();
 const tbody = document.getElementById('rows');
+let connected = false;
+
+// A venue is live while at least one of its feeds is, and the gateway connection itself
+// (`upstream`, shown by `tolmach view`) is not down.
+function venueLive(venue) {
+  if (!connected) return false;
+  const up = feeds.get('upstream');
+  if (up && up.state !== 'live') return false;
+  let any = false;
+  for (const f of feeds.values()) {
+    if (f.venue === venue) { if (f.state === 'live') return true; any = true; }
+  }
+  return !any; // no status seen for the venue yet: do not grey it out on a guess
+}
+
+function direction(cell, prev, next) {
+  if (prev === null || isNaN(prev) || isNaN(next) || prev === next) return;
+  cell.className = next > prev ? 'up' : 'down';
+}
+
+function age(ms) {
+  if (!(ms >= 0)) return '';
+  if (ms < 10000) return (ms / 1000).toFixed(1) + ' s';
+  if (ms < 120000) return Math.round(ms / 1000) + ' s';
+  if (ms < 7200000) return Math.round(ms / 60000) + ' min';
+  return Math.round(ms / 3600000) + ' h';
+}
+
 function connect() {
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-  ws.onopen = () => ws.send(JSON.stringify({op: 'subscribe', keys: ['*']}));
-  ws.onclose = () => setTimeout(connect, 1000);
+  ws.onopen = () => { connected = true; ws.send(JSON.stringify({op: 'subscribe', keys: ['*']})); };
+  ws.onclose = () => { connected = false; refresh(); renderFeeds(); setTimeout(connect, 1000); };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.type === 'status') { feeds.set(m.feed.session, m.feed); renderFeeds(); return; }
+    if (m.type === 'status') { feeds.set(m.feed.session, m.feed); renderFeeds(); refresh(); return; }
     if (m.type !== 'quote') return;
     const key = m.venue + ':' + m.symbol;
     let r = rows.get(key);
     if (!r) {
       const tr = document.createElement('tr');
-      tr.innerHTML = '<td></td><td></td><td></td><td></td><td></td><td></td><td></td>';
+      tr.innerHTML = '<td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>';
       tbody.appendChild(tr);
-      r = {tr, n: 0, bid: null};
+      r = {tr, venue: m.venue, n: 0, bid: null, ask: null, recv: NaN};
       rows.set(key, r);
     }
     const c = r.tr.children;
+    const bid = Number(m.bid), ask = Number(m.ask);
     c[0].textContent = key;
-    c[1].className = r.bid === null ? '' : (Number(m.bid) > r.bid ? 'up' : Number(m.bid) < r.bid ? 'down' : c[1].className);
+    direction(c[1], r.bid, bid); direction(c[2], r.ask, ask);
     c[1].textContent = m.bid ?? '—'; c[2].textContent = m.ask ?? '—';
     c[3].textContent = m.bid_size ?? ''; c[4].textContent = m.ask_size ?? '';
     c[5].textContent = m.venue_time ? (new Date(m.recv_time) - new Date(m.venue_time)) + ' ms' : '';
-    c[6].textContent = ++r.n;
-    r.bid = Number(m.bid);
+    c[7].textContent = ++r.n;
+    r.bid = bid; r.ask = ask; r.recv = Date.parse(m.recv_time);
+    r.tr.classList.toggle('indicative', m.tradable === false);
+    paint(r);
   };
 }
+
+function paint(r) {
+  r.tr.classList.toggle('stale', !venueLive(r.venue));
+  r.tr.children[6].textContent = age(Date.now() - r.recv);
+}
+
+function refresh() { for (const r of rows.values()) paint(r); }
+
 function renderFeeds() {
-  document.getElementById('feeds').innerHTML = [...feeds.values()]
+  const shown = [...feeds.values()];
+  if (!connected) shown.push({session: 'page', role: 'disconnected', state: 'down'});
+  document.getElementById('feeds').innerHTML = shown
     .map(f => `<span class="${f.state === 'live' ? 'live' : 'dead'}">● ${f.session} (${f.role})</span>`).join('');
 }
+
+setInterval(refresh, 500);
 connect();
 </script>
 </body>
