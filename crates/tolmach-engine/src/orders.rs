@@ -74,6 +74,7 @@ struct Venue {
     tx: mpsc::Sender<OrderCommand>,
     status: watch::Receiver<SessionStatus>,
     forwarder: Option<Arc<dyn OrderForwarder>>,
+    reconciler: Option<Arc<dyn tolmach_venue::Reconciler>>,
 }
 
 pub struct OrderRouter {
@@ -119,8 +120,12 @@ impl OrderRouter {
         tx: mpsc::Sender<OrderCommand>,
         mut events: broadcast::Receiver<OrderEvent>,
         mut status: watch::Receiver<SessionStatus>,
+        reconciler: Option<Arc<dyn tolmach_venue::Reconciler>>,
     ) {
-        self.venues.lock().unwrap().insert(venue.to_string(), Venue { tx, status: status.clone(), forwarder: None });
+        self.venues
+            .lock()
+            .unwrap()
+            .insert(venue.to_string(), Venue { tx, status: status.clone(), forwarder: None, reconciler });
         let me = self.clone();
         tokio::spawn(async move {
             loop {
@@ -305,10 +310,27 @@ impl OrderRouter {
             return;
         }
         info!(%venue, orders = open.len(), "reconciling open orders with the venue");
-        let tx = self.venues.lock().unwrap().get(venue).map(|v| v.tx.clone());
-        let Some(tx) = tx else { return };
+        let (tx, rec) = match self.venues.lock().unwrap().get(venue) {
+            Some(v) => (v.tx.clone(), v.reconciler.clone()),
+            None => return,
+        };
         for r in open {
-            let _ = tx.send(OrderCommand::Status { order: r.order.clone(), order_id: r.venue_order_id.clone() }).await;
+            match &rec {
+                // Out of band (REST): apply the answer as an execution report.
+                Some(rec) => match rec.order_status(&r.order, r.venue_order_id.as_deref()).await {
+                    Ok(Some(x)) => self.on_event(OrderEvent::Execution(x)).await,
+                    Ok(None) => {
+                        warn!(%venue, cl_ord_id = %r.order.cl_ord_id, "the venue does not know this open order")
+                    }
+                    Err(e) => warn!(%venue, cl_ord_id = %r.order.cl_ord_id, error = %e, "status query failed"),
+                },
+                // In band: OrderStatusRequest over the FIX session.
+                None => {
+                    let _ = tx
+                        .send(OrderCommand::Status { order: r.order.clone(), order_id: r.venue_order_id.clone() })
+                        .await;
+                }
+            }
         }
     }
 
@@ -430,7 +452,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let (ev_tx, _) = broadcast::channel(8);
         let (_st_tx, st_rx) = watch::channel(status(Role::Leader, "ready"));
-        r.attach("binance", tx, ev_tx.subscribe(), st_rx);
+        r.attach("binance", tx, ev_tx.subscribe(), st_rx, None);
         let mut updates = r.subscribe();
 
         let Placed::Sent { cl_ord_id } = r.place("desk", "c1", order()).await.unwrap() else { panic!() };
@@ -492,7 +514,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let (ev_tx, _) = broadcast::channel(8);
         let (_st_tx, st_rx) = watch::channel(status(Role::Follower, "standby"));
-        r.attach("binance", tx, ev_tx.subscribe(), st_rx);
+        r.attach("binance", tx, ev_tx.subscribe(), st_rx, None);
         assert!(matches!(r.place("desk", "c1", order()).await, Err(OrderError::NotLeader { .. })));
         let fwd = Arc::new(Fwd(Mutex::new(vec![])));
         r.set_forwarder("binance", fwd.clone());
@@ -515,7 +537,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let (ev_tx, _) = broadcast::channel(8);
         let (st_tx, st_rx) = watch::channel(status(Role::Follower, "standby"));
-        r.attach("binance", tx, ev_tx.subscribe(), st_rx);
+        r.attach("binance", tx, ev_tx.subscribe(), st_rx, None);
         st_tx.send(status(Role::Leader, "ready")).unwrap();
         let cmd = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.unwrap();
         assert!(matches!(cmd, Some(OrderCommand::Status { order, .. }) if order.cl_ord_id == "open1"));

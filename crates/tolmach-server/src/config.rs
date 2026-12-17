@@ -78,8 +78,15 @@ pub enum StoreKind {
 pub struct OrdersConfig {
     #[serde(default)]
     pub store: StoreKind,
-    /// `postgres://user:pass@host:5432/db`, from a file or an environment variable.
+    /// `postgres://user:pass@host:5432/db`, from a file or an environment variable. Add
+    /// `?sslmode=require` to refuse a plain connection.
     pub postgres_url: Option<SecretSource>,
+    /// Connect over TLS, verifying the server certificate.
+    #[serde(default)]
+    pub postgres_tls: bool,
+    /// CA that signed the server certificate (CloudNativePG: the `<cluster>-ca` secret);
+    /// without it the public web roots are trusted. Implies `postgres_tls`.
+    pub postgres_ca_file: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +160,20 @@ pub struct SessionConfig {
     pub options: BTreeMap<String, String>,
     #[serde(default)]
     pub instruments: Vec<InstrumentSpec>,
+    /// How replicas share this session: `lease` (one leader, standbys relay), `independent`
+    /// (every replica keeps its own session; venues that allow it), `auto` (independent for
+    /// market data where the venue allows concurrent sessions, otherwise lease).
+    #[serde(default)]
+    pub ha: HaMode,
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HaMode {
+    #[default]
+    Auto,
+    Lease,
+    Independent,
 }
 
 fn yes() -> bool {

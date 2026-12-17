@@ -12,6 +12,7 @@
 pub mod coord;
 pub mod driver;
 pub mod hub;
+pub mod metrics;
 pub mod orders;
 pub mod store;
 pub mod transport;

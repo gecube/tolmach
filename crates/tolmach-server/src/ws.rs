@@ -55,6 +55,10 @@ pub struct AppState {
     pub identity: String,
     pub auth: Authenticator,
     pub orders: Arc<OrderRouter>,
+    /// Per session: (session, venue, venue → gateway latency).
+    pub wire_latency: Vec<(String, String, Arc<tolmach_engine::metrics::Histogram>)>,
+    /// Gateway decode → WebSocket write, sampled at the first message of each burst.
+    pub fanout_latency: tolmach_engine::metrics::Histogram,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -150,6 +154,12 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         s,
         "# TYPE tolmach_session_ready gauge\n# TYPE tolmach_session_leader gauge\n# TYPE tolmach_session_quotes_total counter"
     );
+    let _ = writeln!(s, "# TYPE tolmach_wire_latency_seconds histogram");
+    for (session, venue, h) in &st.wire_latency {
+        h.render(&mut s, "tolmach_wire_latency_seconds", &format!("session=\"{session}\",venue=\"{venue}\""));
+    }
+    let _ = writeln!(s, "# TYPE tolmach_fanout_latency_seconds histogram");
+    st.fanout_latency.render(&mut s, "tolmach_fanout_latency_seconds", "");
     for r in &st.sessions {
         let x = r.borrow();
         let l = format!("session=\"{}\",venue=\"{}\"", x.session, x.venue);
@@ -383,7 +393,13 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
                 let mut n = 0;
                 while let Some((key, item)) = next.take() {
                     let msg = match item {
-                        Ok(u) => Some(text(&u.json)),
+                        Ok(u) => {
+                            if n == 0 {
+                                let d = chrono::Utc::now() - u.quote.recv_time;
+                                st.fanout_latency.observe(d.num_microseconds().unwrap_or(0) as f64 / 1e6);
+                            }
+                            Some(text(&u.json))
+                        }
                         Err(BroadcastStreamRecvError::Lagged(skipped)) => {
                             // Too slow: skip to the newest quote for this instrument.
                             st.metrics.ws_conflated.fetch_add(skipped, Ordering::Relaxed);

@@ -251,7 +251,17 @@ async fn serve(cfg: Config) -> Result<()> {
                 // The database may start after us (a fresh cluster, a restart): retry for a minute.
                 let mut attempt = 0u32;
                 loop {
-                    match tolmach_store_pg::PgOrderStore::connect(url.expose()).await {
+                    let tls = cfg.orders.postgres_tls || cfg.orders.postgres_ca_file.is_some();
+                    let ca = match &cfg.orders.postgres_ca_file {
+                        Some(f) => Some(std::fs::read(config::expand_home(f)).with_context(|| format!("reading {f}"))?),
+                        None => None,
+                    };
+                    let connected = if tls {
+                        tolmach_store_pg::PgOrderStore::connect_tls(url.expose(), ca.as_deref()).await
+                    } else {
+                        tolmach_store_pg::PgOrderStore::connect(url.expose()).await
+                    };
+                    match connected {
                         Ok(s) => break Arc::new(s),
                         Err(e) if attempt < 30 => {
                             attempt += 1;
@@ -269,6 +279,7 @@ async fn serve(cfg: Config) -> Result<()> {
     let router = tolmach_engine::OrderRouter::new(store, &cfg.identity());
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut statuses = Vec::new();
+    let mut wire = Vec::new();
     let mut tasks = Vec::new();
     for s in &cfg.sessions {
         let spec = s.to_spec(&cfg.identity())?;
@@ -278,11 +289,33 @@ async fn serve(cfg: Config) -> Result<()> {
             .iter()
             .map(|sym| InstrumentKey { venue: spec.settings.venue.clone(), symbol: sym.clone() })
             .collect();
-        let (driver, handle) = SessionDriver::new(spec, venue, hub.clone(), coord.clone(), DriverOptions::default())
+        // Market data from a venue that allows concurrent sessions needs no leader: every
+        // replica keeps its own session (hot-hot), so losing one costs no gap at all.
+        let concurrent = venue.session(&spec.settings).map(|p| p.capabilities.concurrent_sessions).unwrap_or(false);
+        let independent = match s.ha {
+            config::HaMode::Lease => false,
+            config::HaMode::Independent => true,
+            config::HaMode::Auto => concurrent && s.role == Role::MarketData,
+        };
+        if s.ha == config::HaMode::Independent && !concurrent {
+            bail!("session {}: ha = \"independent\" but venue {} allows one session at a time", s.name, s.venue);
+        }
+        if independent && s.role == Role::Orders {
+            bail!("session {}: order sessions need a single leader (ha = \"lease\")", s.name);
+        }
+        let session_coord: Arc<dyn Coordinator> =
+            if independent { LocalCoordinator::new(cfg.identity()) } else { coord.clone() };
+        let (driver, handle) = SessionDriver::new(spec, venue, hub.clone(), session_coord, DriverOptions::default())
             .with_context(|| format!("session {}", s.name))?;
+        if independent && cfg.coordination.mode == CoordinationMode::Kubernetes {
+            info!(session = %s.name, "hot-hot: this replica keeps its own session");
+        }
         statuses.push(handle.status.clone());
+        wire.push((s.name.clone(), s.venue.clone(), handle.wire_latency.clone()));
         if let Some(tx) = handle.orders.clone() {
-            router.attach(&s.venue, tx, handle.order_events.subscribe(), handle.status.clone());
+            let reconciler =
+                reg.get(&s.venue).and_then(|v| v.reconciler(&s.to_spec(&cfg.identity()).ok()?.settings).ok().flatten());
+            router.attach(&s.venue, tx, handle.order_events.subscribe(), handle.status.clone(), reconciler);
             if cfg.coordination.mode == CoordinationMode::Kubernetes {
                 let f = forward::WsForwarder::start(
                     &s.venue,
@@ -296,7 +329,7 @@ async fn serve(cfg: Config) -> Result<()> {
             }
         }
         tasks.push(tokio::spawn(driver.run(stop_rx.clone())));
-        if cfg.coordination.mode == CoordinationMode::Kubernetes && s.role == Role::MarketData {
+        if cfg.coordination.mode == CoordinationMode::Kubernetes && s.role == Role::MarketData && !independent {
             tasks.push(tokio::spawn(relay::run(
                 keys,
                 handle.status.clone(),
@@ -315,6 +348,8 @@ async fn serve(cfg: Config) -> Result<()> {
         identity: cfg.identity(),
         auth: authenticator,
         orders: router,
+        wire_latency: wire,
+        fanout_latency: Default::default(),
     });
     info!(listen = %cfg.server.listen, identity = %cfg.identity(), sessions = cfg.sessions.len(), "tolmach serving");
     state.serving.store(true, Ordering::Release);

@@ -17,3 +17,4 @@ thiserror = "2.0.21"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
 serde = { version = "1.0.230", features = ["derive"] }
 rust_decimal = "1.43.0"
+async-trait = "0.1.92"

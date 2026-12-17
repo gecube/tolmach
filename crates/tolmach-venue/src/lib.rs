@@ -133,6 +133,8 @@ pub enum VenueError {
     Unsupported(&'static str),
     #[error("credentials: {0}")]
     Credentials(String),
+    #[error("venue answered: {0}")]
+    Remote(String),
 }
 
 /// Market data, venue side. One adapter per connection; `reset` on reconnect.
@@ -162,6 +164,19 @@ pub trait OrderAdapter: Send {
     fn on_message(&mut self, msg: &Message) -> Option<OrderEvent>;
 }
 
+/// Asks a venue for an order's current state outside the FIX session (REST, drop copy), for
+/// venues whose FIX API has no OrderStatusRequest. Used to reconcile after a failover.
+#[async_trait::async_trait]
+pub trait Reconciler: Send + Sync {
+    /// The order as the venue knows it now, as an execution report; `None` if the venue does
+    /// not know the order.
+    async fn order_status(
+        &self,
+        order: &NewOrder,
+        venue_order_id: Option<&str>,
+    ) -> Result<Option<tolmach_model::order::Execution>, VenueError>;
+}
+
 /// A venue plugin.
 pub trait Venue: Send + Sync {
     fn id(&self) -> &'static str;
@@ -171,6 +186,11 @@ pub trait Venue: Send + Sync {
     }
     fn orders(&self, _s: &SessionSettings) -> Result<Box<dyn OrderAdapter>, VenueError> {
         Err(VenueError::Unsupported("order entry"))
+    }
+    /// An out-of-band status source for reconciliation, if the venue has one and it is
+    /// configured.
+    fn reconciler(&self, _s: &SessionSettings) -> Result<Option<Arc<dyn Reconciler>>, VenueError> {
+        Ok(None)
     }
 }
 

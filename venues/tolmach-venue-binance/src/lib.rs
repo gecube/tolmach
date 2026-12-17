@@ -14,6 +14,8 @@
 //!   the heartbeat interval. Use `sender_comp_id = "auto"` to derive a per-replica id, so a
 //!   standby taking over after a crash is not locked out by the dead leader's id.
 //! * Symbols: canonical `BTC/USDT` is `BTCUSDT` on the wire.
+//! * No OrderStatusRequest over FIX: with option `rest_url` (e.g. `https://testnet.binance.vision`)
+//!   the plugin reconciles open orders through the signed REST endpoint `GET /api/v3/order`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,7 +32,9 @@ use tolmach_model::order::{CancelOrder, NewOrder, OrdType, OrderEvent, TimeInFor
 use tolmach_model::{InstrumentKey, Symbol, VenueId};
 use tolmach_session::{GapPolicy, Hint, LogonContext, Precision, Schedule, SessionConfig, SessionHooks};
 use tolmach_venue::util::{self, MdEntry, ReqIds, TopOfBook};
-use tolmach_venue::{Capabilities, MarketDataAdapter, OrderAdapter, SessionParts, SessionSettings, Venue, VenueError};
+use tolmach_venue::{
+    Capabilities, MarketDataAdapter, OrderAdapter, Reconciler, SessionParts, SessionSettings, Venue, VenueError,
+};
 
 pub struct Binance;
 
@@ -94,6 +98,23 @@ impl Venue for Binance {
         }))
     }
 
+    fn reconciler(&self, s: &SessionSettings) -> Result<Option<Arc<dyn Reconciler>>, VenueError> {
+        let Some(base) = s.option("rest_url") else { return Ok(None) };
+        let key = SigningKey::from_pkcs8_pem(s.credential("private_key_pem")?.expose())
+            .map_err(|e| VenueError::Credentials(format!("Ed25519 private key: {e}")))?;
+        Ok(Some(Arc::new(BinanceRest {
+            base: base.trim_end_matches('/').to_string(),
+            api_key: s.credential("api_key")?.expose().to_string(),
+            key,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| VenueError::Config(e.to_string()))?,
+            symbols: symbol_map(s),
+            venue: s.venue.clone(),
+        })))
+    }
+
     fn orders(&self, s: &SessionSettings) -> Result<Box<dyn OrderAdapter>, VenueError> {
         let symbols = symbol_map(s);
         Ok(Box::new(BinanceOrders {
@@ -121,6 +142,118 @@ pub fn sender_comp_id(s: &SessionSettings) -> Result<String, VenueError> {
         )));
     }
     Ok(id)
+}
+
+/// Signed REST queries, for what the FIX API lacks (order status).
+pub struct BinanceRest {
+    base: String,
+    api_key: String,
+    key: SigningKey,
+    http: reqwest::Client,
+    symbols: BTreeMap<Symbol, String>,
+    venue: VenueId,
+}
+
+/// Percent-encodes what base64 and our parameters may contain.
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+impl BinanceRest {
+    /// `k=v&...&signature=...`: Ed25519 over the query string, base64, URL-encoded.
+    pub fn signed_query(&self, params: &[(&str, String)]) -> String {
+        let q = params.iter().map(|(k, v)| format!("{k}={}", url_encode(v))).collect::<Vec<_>>().join("&");
+        let sig = base64::engine::general_purpose::STANDARD.encode(self.key.sign(q.as_bytes()).to_bytes());
+        format!("{q}&signature={}", url_encode(&sig))
+    }
+}
+
+/// `GET /api/v3/order` answer to an execution report.
+pub fn order_json_to_execution(
+    venue: &VenueId,
+    symbol: Symbol,
+    v: &serde_json::Value,
+) -> Option<tolmach_model::order::Execution> {
+    use tolmach_model::order::{OrderStatus, Side};
+    let dec = |k: &str| v[k].as_str().and_then(|s| tolmach_venue::decimal(Some(s)));
+    let status = match v["status"].as_str()? {
+        "NEW" => OrderStatus::New,
+        "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
+        "FILLED" => OrderStatus::Filled,
+        "CANCELED" => OrderStatus::Canceled,
+        "PENDING_CANCEL" => OrderStatus::PendingCancel,
+        "REJECTED" => OrderStatus::Rejected,
+        "EXPIRED" | "EXPIRED_IN_MATCH" => OrderStatus::Expired,
+        _ => return None,
+    };
+    let executed = dec("executedQty");
+    let quote = dec("cummulativeQuoteQty");
+    Some(tolmach_model::order::Execution {
+        venue: venue.clone(),
+        cl_ord_id: v["clientOrderId"].as_str()?.to_string(),
+        orig_cl_ord_id: None,
+        order_id: v["orderId"].as_u64().map(|x| x.to_string()),
+        exec_id: None,
+        status,
+        symbol: Some(symbol),
+        side: match v["side"].as_str() {
+            Some("BUY") => Some(Side::Buy),
+            Some("SELL") => Some(Side::Sell),
+            _ => None,
+        },
+        last_qty: None,
+        last_px: None,
+        cum_qty: executed,
+        leaves_qty: match (dec("origQty"), executed) {
+            (Some(o), Some(e)) => Some(o - e),
+            _ => None,
+        },
+        avg_px: match (quote, executed) {
+            (Some(q), Some(e)) if !e.is_zero() => Some((q / e).normalize()),
+            _ => None,
+        },
+        text: Some("reconciled via REST".into()),
+        transact_time: v["updateTime"].as_i64().and_then(chrono::DateTime::from_timestamp_millis),
+    })
+}
+
+#[async_trait::async_trait]
+impl Reconciler for BinanceRest {
+    async fn order_status(
+        &self,
+        o: &NewOrder,
+        _venue_order_id: Option<&str>,
+    ) -> Result<Option<tolmach_model::order::Execution>, VenueError> {
+        let ts = Utc::now().timestamp_millis().to_string();
+        let q = self.signed_query(&[
+            ("symbol", wire_symbol(&self.symbols, &o.symbol)),
+            ("origClientOrderId", o.cl_ord_id.clone()),
+            ("recvWindow", "5000".into()),
+            ("timestamp", ts),
+        ]);
+        let resp = self
+            .http
+            .get(format!("{}/api/v3/order?{q}", self.base))
+            .header("X-MBX-APIKEY", &self.api_key)
+            .send()
+            .await
+            .map_err(|e| VenueError::Remote(e.to_string()))?;
+        let code = resp.status();
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+        if body["code"].as_i64() == Some(-2013) {
+            return Ok(None); // Order does not exist.
+        }
+        if !code.is_success() {
+            return Err(VenueError::Remote(format!("{code}: {}", body["msg"].as_str().unwrap_or("?"))));
+        }
+        Ok(order_json_to_execution(&self.venue, o.symbol.clone(), &body))
+    }
 }
 
 pub struct BinanceHooks {
@@ -440,6 +573,44 @@ mod tests {
         let mut bad = settings();
         bad.sender_comp_id = "TOLMACH-tolmach-pod".into();
         assert!(matches!(Binance.session(&bad), Err(VenueError::Config(_))));
+    }
+
+    #[test]
+    fn rest_signature_verifies_and_status_maps() {
+        use ed25519_dalek::Verifier;
+        let mut s = settings();
+        s.options.insert("rest_url".into(), "https://testnet.binance.vision/".into());
+        let key = SigningKey::from_pkcs8_pem(DOC_KEY).unwrap();
+        let rest = BinanceRest {
+            base: "https://testnet.binance.vision".into(),
+            api_key: DOC_API_KEY.into(),
+            key: key.clone(),
+            http: reqwest::Client::new(),
+            symbols: symbol_map(&s),
+            venue: VenueId::new("binance"),
+        };
+        let q = rest.signed_query(&[
+            ("symbol", "BTCUSDT".into()),
+            ("origClientOrderId", "eb000w7woijqsl4w".into()),
+            ("timestamp", "1797488195000".into()),
+        ]);
+        let (payload, sig) = q.split_once("&signature=").unwrap();
+        assert_eq!(payload, "symbol=BTCUSDT&origClientOrderId=eb000w7woijqsl4w&timestamp=1797488195000");
+        let sig = sig.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
+        let raw = base64::engine::general_purpose::STANDARD.decode(sig).unwrap();
+        let sig = ed25519_dalek::Signature::from_slice(&raw).unwrap();
+        assert!(key.verifying_key().verify(payload.as_bytes(), &sig).is_ok());
+        assert!(Binance.reconciler(&s).unwrap().is_some());
+        assert!(Binance.reconciler(&settings()).unwrap().is_none(), "no rest_url, no reconciler");
+
+        // Shape of GET /api/v3/order from the Binance docs, with a partial fill.
+        let v: serde_json::Value = serde_json::from_str(r#"{"symbol":"BTCUSDT","orderId":5351931,"clientOrderId":"eb000w7woijqsl4w",
+            "price":"30000.00000000","origQty":"0.00100000","executedQty":"0.00040000","cummulativeQuoteQty":"12.00000000",
+            "status":"PARTIALLY_FILLED","type":"LIMIT","side":"BUY","updateTime":1797488196000}"#).unwrap();
+        let e = order_json_to_execution(&VenueId::new("binance"), Symbol::new("BTC/USDT"), &v).unwrap();
+        assert_eq!(e.status, tolmach_model::order::OrderStatus::PartiallyFilled);
+        assert_eq!((e.cum_qty, e.leaves_qty, e.avg_px), (Some(dec!(0.0004)), Some(dec!(0.0006)), Some(dec!(30000))));
+        assert_eq!(e.order_id.as_deref(), Some("5351931"));
     }
 
     #[test]

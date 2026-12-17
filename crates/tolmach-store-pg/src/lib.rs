@@ -5,7 +5,9 @@
 //! race): `tolmach_order` (one row per order), `tolmach_cancel` (cancel request id → order) and
 //! `tolmach_execution` (every execution report, as received, for audit).
 //!
-//! TLS to the database is not wired yet: use `sslmode=disable` inside a trusted network.
+//! TLS: [`PgOrderStore::connect_tls`] verifies the server against a given CA (CloudNativePG
+//! keeps it in the `<cluster>-ca` secret) or the public web roots; add `sslmode=require` to the
+//! URL to refuse a plain connection. [`PgOrderStore::connect`] connects without TLS.
 
 use async_trait::async_trait;
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
@@ -101,11 +103,45 @@ fn record(r: &Row) -> Result<OrderRecord, StoreError> {
 }
 
 impl PgOrderStore {
-    /// Connects with a libpq-style URL (`postgres://user:pass@host:5432/db`) and creates the
-    /// tables if needed.
+    /// Connects without TLS with a libpq-style URL (`postgres://user:pass@host:5432/db`) and
+    /// creates the tables if needed.
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
         let cfg = Config { url: Some(url.to_string()), ..Default::default() };
         let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).map_err(err)?;
+        Self::init(pool).await
+    }
+
+    /// Connects over TLS. `ca_pem`: the CA that signed the server certificate; `None` trusts
+    /// the public web roots. Hostname verification is on.
+    pub async fn connect_tls(url: &str, ca_pem: Option<&[u8]>) -> Result<Self, StoreError> {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        match ca_pem {
+            Some(pem) => {
+                for cert in CertificateDer::pem_slice_iter(pem) {
+                    roots.add(cert.map_err(err)?).map_err(err)?;
+                }
+                if roots.is_empty() {
+                    return Err(err("no certificate in the CA file"));
+                }
+            }
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(err)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let cfg = Config { url: Some(url.to_string()), ..Default::default() };
+        let pool =
+            cfg.create_pool(Some(Runtime::Tokio1), tokio_postgres_rustls::MakeRustlsConnect::new(tls)).map_err(err)?;
+        Self::init(pool).await
+    }
+
+    async fn init(pool: Pool) -> Result<Self, StoreError> {
         let mut c = pool.get().await.map_err(err)?;
         let tx = c.transaction().await.map_err(err)?;
         tx.execute("SELECT pg_advisory_xact_lock(hashtext('tolmach_schema'))", &[]).await.map_err(err)?;
@@ -303,5 +339,25 @@ mod tests {
         let prefix =
             format!("t{}-", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         tolmach_engine::store::conformance::run(&store, &prefix).await;
+    }
+
+    /// Runs against `TOLMACH_TEST_PG_TLS_DSN` (with `sslmode=require`) and the CA in
+    /// `TOLMACH_TEST_PG_TLS_CA`; skipped without them.
+    #[tokio::test]
+    async fn postgres_store_over_tls() {
+        let (Ok(dsn), Ok(ca)) = (std::env::var("TOLMACH_TEST_PG_TLS_DSN"), std::env::var("TOLMACH_TEST_PG_TLS_CA"))
+        else {
+            eprintln!("TOLMACH_TEST_PG_TLS_DSN/CA not set: skipping the TLS test");
+            return;
+        };
+        let pem = std::fs::read(ca).unwrap();
+        let store = PgOrderStore::connect_tls(&dsn, Some(&pem)).await.expect("TLS connect with the right CA");
+        let prefix =
+            format!("tls{}-", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        tolmach_engine::store::conformance::run(&store, &prefix).await;
+        // The web roots do not know a private CA: the handshake must fail.
+        assert!(PgOrderStore::connect_tls(&dsn, None).await.is_err(), "unknown CA must be refused");
+        // And a plain client must be refused by sslmode=require.
+        assert!(PgOrderStore::connect(&dsn).await.is_err(), "no TLS with sslmode=require must fail");
     }
 }

@@ -105,6 +105,16 @@ specification is under NDA belongs in a private crate that depends on tolmach.
 5. On disconnect: back off exponentially. If not ready for too long while the venue is open,
    hand the lease over — the other replica may have the working network path.
 
+### Replicas per session: lease or independent
+
+Every session runs in one of two modes (`ha` in its configuration):
+
+* `lease`: one replica holds the session, the other stands by and relays quotes. Required for
+  order sessions and for venues that allow one logon per CompID (LMAX, most FX venues).
+* `independent`: every replica keeps its own session, each publishes to its own clients;
+  nothing to take over, so no gap. Only for market data on venues that allow concurrent
+  sessions (Binance, with a per-replica SenderCompID). `auto` picks this whenever allowed.
+
 ### Coordination and fencing
 
 `Coordinator` grants a lease per session. `K8sLeases` implements it on
@@ -161,7 +171,7 @@ state), and reconciliation after a GapFill covered orders, need durable order st
   OrderStatusRequest for every open order in the store. This matters: the LMAX demo cancels open
   orders when a session logs out, so after a handover the store said "new" while the venue had
   cancelled — the status request corrected it. Venues without OrderStatusRequest over FIX
-  (Binance) keep their last known state until the next execution report.
+  provide a `Reconciler` instead: Binance queries its signed REST endpoint (`rest_url`).
 
 ## Authentication
 
@@ -196,10 +206,8 @@ relay from the leader.
 
 ## Roadmap
 
-* TLS to Postgres; reconciliation for venues without FIX status requests (Binance: REST or
-  drop copy); cancel-on-disconnect policy per venue made explicit in configuration.
-* Hot-hot replicas for venues that allow concurrent sessions (Binance): zero-gap failover.
+* Cancel-on-disconnect policy per venue made explicit in configuration.
 * Make-before-break reconnect on venue maintenance notices.
 * Short-lived signed tokens (JWT/PASETO) next to static tokens; mTLS.
-* gRPC/Connect API next to WebSocket; Prometheus histograms for wire and fan-out latency.
+* gRPC/Connect API next to WebSocket.
 * More venues.

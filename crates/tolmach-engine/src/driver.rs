@@ -110,6 +110,8 @@ pub struct DriverHandle {
     pub status: watch::Receiver<SessionStatus>,
     pub orders: Option<mpsc::Sender<OrderCommand>>,
     pub order_events: broadcast::Sender<OrderEvent>,
+    /// Venue time to decode time of quotes, in seconds (wire plus the venue's own delay).
+    pub wire_latency: Arc<crate::metrics::Histogram>,
 }
 
 pub struct SessionDriver {
@@ -123,6 +125,7 @@ pub struct SessionDriver {
     order_events: broadcast::Sender<OrderEvent>,
     opts: DriverOptions,
     base: Instant,
+    wire_latency: Arc<crate::metrics::Histogram>,
 }
 
 /// Lease deadline as milliseconds since `base`; writes to the venue stop after it.
@@ -203,7 +206,13 @@ impl SessionDriver {
             SessionRole::MarketData => (None, None),
         };
         let order_events = broadcast::channel(4096).0;
-        let handle = DriverHandle { status: status_rx, orders: orders_tx, order_events: order_events.clone() };
+        let wire_latency = Arc::new(crate::metrics::Histogram::default());
+        let handle = DriverHandle {
+            status: status_rx,
+            orders: orders_tx,
+            order_events: order_events.clone(),
+            wire_latency: wire_latency.clone(),
+        };
         Ok((
             Self {
                 spec,
@@ -216,6 +225,7 @@ impl SessionDriver {
                 order_events,
                 opts,
                 base: Instant::now(),
+                wire_latency,
             },
             handle,
         ))
@@ -586,6 +596,10 @@ impl SessionDriver {
                         for ev in md.on_message(&msg, Utc::now()) {
                             match ev {
                                 MdEvent::Quote(q) => {
+                                    if let Some(vt) = q.venue_time {
+                                        let d = (q.recv_time - vt).num_microseconds().unwrap_or(0) as f64 / 1e6;
+                                        self.wire_latency.observe(d);
+                                    }
                                     self.hub.publish(q);
                                     self.status.send_modify(|s| s.quotes += 1);
                                 }

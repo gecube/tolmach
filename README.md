@@ -122,6 +122,7 @@ Logout, and the new leader learnt that from the venue.
 | Binance | News (35=B) announces maintenance: reconnect before being cut off | `SessionHooks::inspect` |
 | Binance | SenderCompID `^[a-zA-Z0-9-_]{1,8}$`, unique across the account's sessions, blocked for 2×HeartBtInt after an unclean end: `auto` ids per replica and session | `sender_comp_id` |
 | Binance | No AvgPx on executions: computed from CumQuoteQty (25017) | `BinanceOrders` |
+| Binance | No OrderStatusRequest over FIX: open orders reconciled through signed REST `GET /api/v3/order` (option `rest_url`) | `BinanceRest` |
 | LMAX | 553/554 logon, ResetSeqNumFlag=Y on every logon | `LmaxHooks` |
 | LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); the 17 majors built in; quantities in contracts; no SecurityListRequest | adapter |
 | LMAX | Limit prices far from the market are refused (`OUTSIDE_ALLOWED_PRICE_RANGE`) | passed through as `rejected` |
@@ -144,8 +145,14 @@ leader's quotes, so clients may connect to either replica.
 * **Sequence numbers** survive a failover as *watermarks* stored with the lease — a lagging
   `next_in` floor and a leading `next_out` ceiling — so the lease is written every few
   seconds, not on every message. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
-* **Orders** live in Postgres when configured; replicas forward order requests to the leader
-  of the venue's order session over an internal, token-authenticated WebSocket.
+* **Orders** live in Postgres when configured (TLS with CA verification supported); replicas
+  forward order requests to the leader of the venue's order session over an internal,
+  token-authenticated WebSocket.
+* **Hot-hot market data** where the venue allows concurrent sessions (Binance): every replica
+  keeps its own session (`ha = "auto"` picks it), so losing a replica costs no gap at all.
+
+Metrics at `/metrics` include `tolmach_wire_latency_seconds` (venue time to decode, per
+session) and `tolmach_fanout_latency_seconds` (decode to WebSocket write) histograms.
 
 Manifests: [`deploy/kubernetes`](deploy/kubernetes) (with a throwaway Postgres for demos;
 use an operator such as CloudNativePG in production).

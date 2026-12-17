@@ -20,7 +20,8 @@ mode = "none"                     # "tokens" to require bearer tokens
 
 [orders]
 store = "memory"                  # "postgres": orders survive restarts and failovers
-# postgres_url = { file = "/var/run/secrets/tolmach/postgres-url" }
+# postgres_url = { file = "/var/run/secrets/tolmach/postgres-url" }   # add ?sslmode=require
+# postgres_ca_file = "/var/run/secrets/postgres-ca/ca.crt"              # TLS, verify against this CA
 
 # Binance Spot testnet market data. Register an Ed25519 public key at
 # https://testnet.binance.vision/ and store the API key and the private key in files.
@@ -36,6 +37,7 @@ symbols = ["BTC/USDT", "ETH/USDT"]
 credentials.api_key = { file = "~/.config/tolmach/binance-api-key" }
 credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
 # options.depth = "1"             # 1 = book ticker; >1 = price levels
+# ha = "auto"                     # independent (hot-hot) here: Binance allows concurrent sessions
 
 # Binance Spot testnet order entry (the same keys).
 # [[session]]
@@ -48,6 +50,7 @@ credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
 # target_comp_id = "SPOT"
 # credentials.api_key = { file = "~/.config/tolmach/binance-api-key" }
 # credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
+# options.rest_url = "https://testnet.binance.vision"   # reconcile open orders after failover
 
 # LMAX Global demo market data (ask LMAX to enable FIX on your demo account).
 [[session]]
