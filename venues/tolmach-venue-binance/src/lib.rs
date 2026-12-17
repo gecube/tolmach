@@ -279,6 +279,8 @@ pub struct BinanceOrders {
 
 impl OrderAdapter for BinanceOrders {
     fn new_order(&mut self, o: &NewOrder, _now: DateTime<Utc>) -> Result<OutMsg, VenueError> {
+        // Remember the canonical name, so execution reports come back as `BTC/USDT`.
+        self.by_wire.entry(wire_symbol(&self.symbols, &o.symbol)).or_insert_with(|| o.symbol.clone());
         let mut m = OutMsg::new("D").with(tags::CL_ORD_ID, &o.cl_ord_id).with(tags::ORDER_QTY, o.qty).with(
             tags::ORD_TYPE,
             match o.ord_type {
@@ -318,6 +320,14 @@ impl OrderAdapter for BinanceOrders {
         match msg.msg_type() {
             "8" => {
                 let mut e = util::execution(&self.venue, msg, symbol)?;
+                // Binance sends CumQuoteQty (25017) instead of AvgPx.
+                if e.avg_px.is_none() {
+                    if let (Some(quote), Some(cum)) = (tolmach_venue::decimal(msg.get(25017)), e.cum_qty) {
+                        if !cum.is_zero() {
+                            e.avg_px = Some((quote / cum).normalize());
+                        }
+                    }
+                }
                 if let Some(code) = msg.get(25016) {
                     e.text = Some(format!("{} ({code})", e.text.unwrap_or_default()));
                 }
@@ -459,6 +469,22 @@ mod tests {
         let er = message_from_pipes(
             "8=FIX.4.4|35=8|49=SPOT|56=X|34=2|52=20240612-08:52:21.636837|17=1|11=t1|37=42|38=0.001|40=2|54=1|55=BTCUSDT|44=10000|59=1|150=0|14=0|151=0.001|32=0|39=0|",
         );
+        let mut fresh = Binance.orders(&SessionSettings { instruments: vec![], ..settings() }).unwrap();
+        fresh.new_order(&o, Utc::now()).unwrap();
+        match fresh.on_message(&er) {
+            Some(OrderEvent::Execution(e)) => {
+                assert_eq!(e.symbol, Some(Symbol::new("BTC/USDT")), "learned from the order")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A market fill as the testnet reports it: no AvgPx, CumQuoteQty instead.
+        let fill = message_from_pipes(
+            "8=FIX.4.4|35=8|49=SPOT|56=X|34=3|52=20261217-05:55:45.632922|17=2|11=t2|37=43|38=0.0003|40=1|54=1|55=BTCUSDT|150=F|14=0.0003|151=0|32=0.0003|31=45097.33|25017=13.529199|39=2|",
+        );
+        match oe.on_message(&fill) {
+            Some(OrderEvent::Execution(e)) => assert_eq!(e.avg_px, Some(dec!(45097.33))),
+            other => panic!("{other:?}"),
+        }
         match oe.on_message(&er) {
             Some(OrderEvent::Execution(e)) => {
                 assert_eq!(e.status, tolmach_model::order::OrderStatus::New);

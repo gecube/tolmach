@@ -1,11 +1,17 @@
-//! HTTP and WebSocket front: many clients, near real time.
+//! HTTP and WebSocket front: many clients, near real time, with tokens and entitlements.
 //!
 //! Protocol (JSON text frames):
-//! * client → `{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}` (`"*"` = all),
-//!   `{"op":"unsubscribe","keys":[...]}`, `{"op":"list"}`, `{"op":"ping","id":1}`
+//! * client → `{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}` (`"*"` = all
+//!   the token may see), `{"op":"unsubscribe","keys":[...]}`, `{"op":"list"}`,
+//!   `{"op":"ping","id":1}`;
+//!   orders: `{"op":"place","client_id":"c1","venue":"binance","symbol":"BTC/USDT",
+//!   "side":"buy","qty":"0.001","type":"limit","price":"30000","tif":"gtc"}`,
+//!   `{"op":"cancel","client_id":"c1"}`, `{"op":"orders"}`
 //! * server → `{"type":"quote",...}` (snapshot first, then every update),
-//!   `{"type":"status",...}` per feed, `{"type":"subscribed","keys":[...],"unknown":[...]}`,
-//!   `{"type":"instruments","keys":[...]}`, `{"type":"pong",...}`, `{"type":"error",...}`
+//!   `{"type":"status",...}` per feed, `{"type":"subscribed","keys":[...],"unknown":[...],
+//!   "denied":[...]}`, `{"type":"instruments",...}`, `{"type":"pong",...}`,
+//!   `{"type":"ack",...}`, `{"type":"execution"|"rejected"|"cancel_rejected",...}`,
+//!   `{"type":"orders",...}`, `{"type":"error",...}`
 //!
 //! Each update is pushed the moment it is decoded: no polling, no batching timer. A client
 //! that cannot keep up skips to the newest quote per instrument instead of slowing others.
@@ -15,24 +21,30 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use rust_decimal::Decimal;
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tolmach_engine::{Hub, SessionStatus};
-use tolmach_model::InstrumentKey;
+use tolmach_engine::{Hub, OrderRouter, Placed, SessionStatus};
+use tolmach_model::order::{NewOrder, OrdType, Side, TimeInForce};
+use tolmach_model::{InstrumentKey, Symbol, VenueId};
+use tracing::info;
+
+use crate::auth::{AuthMode, Authenticator, Principal, SUBPROTOCOL};
 
 #[derive(Default)]
 pub struct Metrics {
     pub ws_clients: AtomicI64,
     pub ws_messages: AtomicU64,
     pub ws_conflated: AtomicU64,
+    pub ws_auth_failures: AtomicU64,
 }
 
 pub struct AppState {
@@ -41,6 +53,8 @@ pub struct AppState {
     pub metrics: Metrics,
     pub serving: AtomicBool,
     pub identity: String,
+    pub auth: Authenticator,
+    pub orders: Arc<OrderRouter>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -67,10 +81,19 @@ async fn readyz(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn quotes(State(st): State<Arc<AppState>>) -> Response {
+fn unauthorized(st: &AppState, e: impl std::fmt::Display) -> Response {
+    st.metrics.ws_auth_failures.fetch_add(1, Ordering::Relaxed);
+    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], e.to_string()).into_response()
+}
+
+async fn quotes(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let p = match st.auth.authenticate(&headers) {
+        Ok(p) => p,
+        Err(e) => return unauthorized(&st, e),
+    };
     let mut body = Vec::from(&b"["[..]);
     let mut first = true;
-    for k in st.hub.keys() {
+    for k in st.hub.keys().into_iter().filter(|k| p.can_read(k)) {
         if let Some(u) = st.hub.latest(&k) {
             if !first {
                 body.push(b',');
@@ -83,7 +106,12 @@ async fn quotes(State(st): State<Arc<AppState>>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-async fn status(State(st): State<Arc<AppState>>) -> Response {
+async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if st.auth.mode() == AuthMode::Tokens
+        && let Err(e) = st.auth.authenticate(&headers)
+    {
+        return unauthorized(&st, e);
+    }
     let sessions: Vec<SessionStatus> = st.sessions.iter().map(|r| r.borrow().clone()).collect();
     Json(serde_json::json!({
         "identity": st.identity,
@@ -115,6 +143,11 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ = writeln!(
         s,
+        "# TYPE tolmach_auth_failures_total counter\ntolmach_auth_failures_total {}",
+        m.ws_auth_failures.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        s,
         "# TYPE tolmach_session_ready gauge\n# TYPE tolmach_session_leader gauge\n# TYPE tolmach_session_quotes_total counter"
     );
     for r in &st.sessions {
@@ -128,8 +161,13 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], s).into_response()
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(st): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| client(socket, st))
+async fn ws_upgrade(ws: WebSocketUpgrade, headers: HeaderMap, State(st): State<Arc<AppState>>) -> Response {
+    let principal = match st.auth.authenticate(&headers) {
+        Ok(p) => p,
+        Err(e) => return unauthorized(&st, e),
+    };
+    // Browsers that sent `bearer.<token>` also offer `tolmach.v1`; select it.
+    ws.protocols([SUBPROTOCOL]).on_upgrade(move |socket| client(socket, st, principal))
 }
 
 #[derive(Deserialize)]
@@ -139,6 +177,17 @@ struct Op {
     keys: Vec<String>,
     #[serde(default)]
     id: Option<serde_json::Value>,
+    // orders
+    client_id: Option<String>,
+    venue: Option<String>,
+    symbol: Option<String>,
+    side: Option<Side>,
+    qty: Option<Decimal>,
+    #[serde(rename = "type")]
+    ord_type: Option<OrdType>,
+    price: Option<Decimal>,
+    tif: Option<TimeInForce>,
+    account: Option<String>,
 }
 
 fn parse_key(k: &str) -> Option<InstrumentKey> {
@@ -155,11 +204,129 @@ fn json(v: serde_json::Value) -> Message {
     Message::Text(v.to_string().into())
 }
 
-async fn client(socket: WebSocket, st: Arc<AppState>) {
+fn new_order(op: &Op) -> Result<(String, NewOrder), String> {
+    let need = |f: &Option<String>, name: &str| f.clone().ok_or_else(|| format!("missing {name}"));
+    let client_id = need(&op.client_id, "client_id")?;
+    let ord_type = op.ord_type.unwrap_or(if op.price.is_some() { OrdType::Limit } else { OrdType::Market });
+    if ord_type == OrdType::Limit && op.price.is_none() {
+        return Err("a limit order needs a price".into());
+    }
+    let qty = op.qty.ok_or("missing qty")?;
+    if qty <= Decimal::ZERO {
+        return Err("qty must be positive".into());
+    }
+    Ok((
+        client_id,
+        NewOrder {
+            venue: VenueId::new(need(&op.venue, "venue")?),
+            cl_ord_id: String::new(),
+            symbol: Symbol::new(need(&op.symbol, "symbol")?),
+            side: op.side.ok_or("missing side")?,
+            qty,
+            ord_type,
+            price: op.price,
+            tif: op.tif.unwrap_or(if ord_type == OrdType::Limit { TimeInForce::Gtc } else { TimeInForce::Ioc }),
+            account: op.account.clone(),
+        },
+    ))
+}
+
+async fn handle_op(st: &AppState, p: &Principal, op: Op, streams: &mut QuoteStreams) -> Vec<Message> {
+    let mut out = Vec::new();
+    match op.op.as_str() {
+        "subscribe" => {
+            let mut keys: Vec<InstrumentKey> = Vec::new();
+            let mut unknown: Vec<String> = Vec::new();
+            for k in &op.keys {
+                if k == "*" {
+                    keys.extend(st.hub.keys().into_iter().filter(|k| p.can_read(k)));
+                } else {
+                    match parse_key(k) {
+                        Some(key) => keys.push(key),
+                        None => unknown.push(k.clone()),
+                    }
+                }
+            }
+            let (mut known, mut denied) = (Vec::new(), Vec::new());
+            for k in keys {
+                if !p.can_read(&k) {
+                    denied.push(k.to_string());
+                    continue;
+                }
+                match st.hub.subscribe(&k) {
+                    Some((latest, live)) => {
+                        if let Some(u) = latest {
+                            out.push(text(&u.json));
+                        }
+                        streams.insert(k.clone(), BroadcastStream::new(live));
+                        known.push(k.to_string());
+                    }
+                    None => unknown.push(k.to_string()),
+                }
+            }
+            out.push(json(serde_json::json!({"type":"subscribed","keys":known,"unknown":unknown,"denied":denied})));
+        }
+        "unsubscribe" => {
+            for k in op.keys.iter().filter_map(|k| parse_key(k)) {
+                streams.remove(&k);
+            }
+        }
+        "list" => {
+            let keys: Vec<String> = st.hub.keys().iter().filter(|k| p.can_read(k)).map(|k| k.to_string()).collect();
+            out.push(json(serde_json::json!({"type":"instruments","keys":keys})));
+        }
+        "ping" => out.push(json(serde_json::json!({
+            "type":"pong","id":op.id,"time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        }))),
+        "place" => {
+            let err = |client_id: &Option<String>, e: String| {
+                json(serde_json::json!({"type":"error","op":"place","client_id":client_id,"error":e}))
+            };
+            match new_order(&op) {
+                Err(e) => out.push(err(&op.client_id, e)),
+                Ok((_, o)) if !p.can_trade(o.venue.as_str()) => {
+                    out.push(err(&op.client_id, format!("token {} may not trade on {}", p.name, o.venue)))
+                }
+                Ok((client_id, o)) => match st.orders.place(&p.name, &client_id, o).await {
+                    Ok(Placed::Sent { cl_ord_id }) => {
+                        info!(owner = %p.name, %client_id, %cl_ord_id, "order sent");
+                        out.push(json(serde_json::json!({"type":"ack","op":"place","client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":false})))
+                    }
+                    Ok(Placed::Duplicate { cl_ord_id, status }) => out.push(json(serde_json::json!({
+                        "type":"ack","op":"place","client_id":client_id,"cl_ord_id":cl_ord_id,"duplicate":true,"status":status
+                    }))),
+                    Err(e) => out.push(err(&Some(client_id), e.to_string())),
+                },
+            }
+        }
+        "cancel" => {
+            let Some(client_id) = op.client_id.clone() else {
+                out.push(json(serde_json::json!({"type":"error","op":"cancel","error":"missing client_id"})));
+                return out;
+            };
+            match st.orders.cancel(&p.name, &client_id).await {
+                Ok(id) => {
+                    out.push(json(serde_json::json!({"type":"ack","op":"cancel","client_id":client_id,"cl_ord_id":id})))
+                }
+                Err(e) => out.push(json(
+                    serde_json::json!({"type":"error","op":"cancel","client_id":client_id,"error":e.to_string()}),
+                )),
+            }
+        }
+        "orders" => out.push(json(serde_json::json!({"type":"orders","orders":st.orders.orders_of(&p.name)}))),
+        other => out.push(json(serde_json::json!({"type":"error","error":format!("unknown op {other}")}))),
+    }
+    out
+}
+
+type QuoteStreams = StreamMap<InstrumentKey, BroadcastStream<Arc<tolmach_engine::QuoteUpdate>>>;
+
+async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
     st.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
     let (mut tx, mut rx) = socket.split();
-    let mut streams: StreamMap<InstrumentKey, BroadcastStream<Arc<tolmach_engine::QuoteUpdate>>> = StreamMap::new();
+    let mut streams: QuoteStreams = StreamMap::new();
     let mut status_rx = st.hub.status();
+    let mut order_rx = st.orders.subscribe();
     let mut ok = true;
     for f in st.hub.status_snapshot() {
         ok &= tx.send(json(serde_json::json!({"type":"status","feed":f}))).await.is_ok();
@@ -172,49 +339,14 @@ async fn client(socket: WebSocket, st: Arc<AppState>) {
                     if matches!(m, Message::Close(_)) { break }
                     continue;
                 };
-                let op: Op = match serde_json::from_str(t.as_str()) {
-                    Ok(op) => op,
-                    Err(e) => { ok = tx.send(json(serde_json::json!({"type":"error","error":e.to_string()}))).await.is_ok(); continue; }
+                let replies = match serde_json::from_str::<Op>(t.as_str()) {
+                    Ok(op) => handle_op(&st, &p, op, &mut streams).await,
+                    Err(e) => vec![json(serde_json::json!({"type":"error","error":e.to_string()}))],
                 };
-                match op.op.as_str() {
-                    "subscribe" => {
-                        let keys: Vec<InstrumentKey> = if op.keys.iter().any(|k| k == "*") {
-                            st.hub.keys()
-                        } else {
-                            op.keys.iter().filter_map(|k| parse_key(k)).collect()
-                        };
-                        let mut known = Vec::new();
-                        let mut unknown: Vec<String> = op.keys.iter().filter(|k| *k != "*" && parse_key(k).is_none()).cloned().collect();
-                        for k in keys {
-                            match st.hub.subscribe(&k) {
-                                Some((latest, live)) => {
-                                    if let Some(u) = latest {
-                                        ok &= tx.send(text(&u.json)).await.is_ok();
-                                    }
-                                    streams.insert(k.clone(), BroadcastStream::new(live));
-                                    known.push(k.to_string());
-                                }
-                                None => unknown.push(k.to_string()),
-                            }
-                        }
-                        ok &= tx.send(json(serde_json::json!({"type":"subscribed","keys":known,"unknown":unknown}))).await.is_ok();
-                    }
-                    "unsubscribe" => {
-                        for k in op.keys.iter().filter_map(|k| parse_key(k)) {
-                            streams.remove(&k);
-                        }
-                    }
-                    "list" => {
-                        let keys: Vec<String> = st.hub.keys().iter().map(|k| k.to_string()).collect();
-                        ok = tx.send(json(serde_json::json!({"type":"instruments","keys":keys}))).await.is_ok();
-                    }
-                    "ping" => {
-                        ok = tx.send(json(serde_json::json!({"type":"pong","id":op.id,"time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)}))).await.is_ok();
-                    }
-                    other => {
-                        ok = tx.send(json(serde_json::json!({"type":"error","error":format!("unknown op {other}")}))).await.is_ok();
-                    }
+                for r in replies {
+                    if tx.feed(r).await.is_err() { ok = false; break; }
                 }
+                ok &= tx.flush().await.is_ok();
             }
             Some(first) = streams.next(), if !streams.is_empty() => {
                 // Write everything that is already waiting, then flush once: one syscall per
@@ -239,6 +371,16 @@ async fn client(socket: WebSocket, st: Arc<AppState>) {
                 }
                 st.metrics.ws_messages.fetch_add(n, Ordering::Relaxed);
                 ok &= tx.flush().await.is_ok();
+            }
+            u = order_rx.recv() => {
+                match u {
+                    Ok(u) if u.owner == p.name => ok = tx.send(text(&u.json)).await.is_ok(),
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        ok = tx.send(json(serde_json::json!({"type":"error","error":format!("missed {n} order updates; send {{\"op\":\"orders\"}}")}))).await.is_ok();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
             }
             Ok(()) = status_rx.changed() => {
                 let feeds: Vec<_> = status_rx.borrow_and_update().values().cloned().collect();

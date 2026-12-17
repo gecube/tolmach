@@ -13,6 +13,15 @@ data:
     mode = "kubernetes"
     namespace = "${POD_NAMESPACE}"
 
+    # To require tokens, switch the mode and give standbys a relay token:
+    # [server] relay_token_file = "/var/run/secrets/tolmach/relay-token"
+    [auth]
+    mode = "none"
+    # [[auth.token]]
+    # name = "relay"
+    # file = "/var/run/secrets/tolmach/relay-token"
+    # allow = ["*"]
+
     [[session]]
     name = "lmax-md"
     venue = "lmax"

@@ -2,8 +2,9 @@
 //!
 //! Quirks handled here:
 //! * Logon: 553 = username, 554 = password, ResetSeqNumFlag=Y on every logon, FIX.4.4.
-//! * Instruments are numeric: SecurityID (48) with SecurityIDSource (22) = 8;
-//!   canonical symbols map to ids through configuration (EUR/USD = 4001 is built in).
+//! * Instruments are numeric: SecurityID (48) with SecurityIDSource (22) = 8. The 17 major
+//!   pairs are built in ([`BUILTIN_IDS`]); others map through configuration.
+//! * No SecurityListRequest (35=x): the venue answers with a session Reject.
 //! * Market data arrives as full refreshes (35=W) with MDEntryDate/Time (272/273).
 //! * Quantities are in contracts, both in market data and order entry.
 //! * One session per account at a time: replicas run active/standby.
@@ -24,8 +25,29 @@ use tolmach_venue::{
     Capabilities, MarketDataAdapter, OrderAdapter, Secret, SessionParts, SessionSettings, Venue, VenueError,
 };
 
-/// SecurityIDs verified against the demo feed.
-pub const BUILTIN_IDS: &[(&str, &str)] = &[("EUR/USD", "4001")];
+/// SecurityIDs of the major pairs. Each was checked on the demo feed (live price, and every
+/// cross against its legs within 1.5 bp) and matches LMAX's published instrument lists, e.g.
+/// <https://assets.lmaxstatic.com/csv/LMAXGlobal-uk-Instruments-LD4.csv>. Other instruments
+/// (NZD/USD is 100613; metals and indices are six-digit too) go in configuration.
+pub const BUILTIN_IDS: &[(&str, &str)] = &[
+    ("EUR/USD", "4001"),
+    ("GBP/USD", "4002"),
+    ("EUR/GBP", "4003"),
+    ("USD/JPY", "4004"),
+    ("GBP/JPY", "4005"),
+    ("EUR/JPY", "4006"),
+    ("AUD/USD", "4007"),
+    ("AUD/JPY", "4008"),
+    ("CHF/JPY", "4009"),
+    ("USD/CHF", "4010"),
+    ("EUR/CHF", "4011"),
+    ("GBP/CHF", "4012"),
+    ("USD/CAD", "4013"),
+    ("GBP/CAD", "4014"),
+    ("EUR/CAD", "4015"),
+    ("EUR/AUD", "4016"),
+    ("GBP/AUD", "4017"),
+];
 
 pub struct Lmax;
 
@@ -321,8 +343,14 @@ mod tests {
 
     #[test]
     fn configured_instrument_and_unknown_one() {
-        let mut md = Lmax.market_data(&settings()).unwrap();
-        assert_eq!(md.subscribe(&[Symbol::new("GBP/USD")]).unwrap()[0].get(48), Some("4002"));
+        let mut s = settings();
+        s.instruments = vec![InstrumentSpec {
+            symbol: Symbol::new("NZD/USD"),
+            fields: [("security_id".to_string(), "100613".to_string())].into(),
+        }];
+        let mut md = Lmax.market_data(&s).unwrap();
+        assert_eq!(md.subscribe(&[Symbol::new("GBP/AUD")]).unwrap()[0].get(48), Some("4017"), "built in");
+        assert_eq!(md.subscribe(&[Symbol::new("NZD/USD")]).unwrap()[0].get(48), Some("100613"), "configured");
         assert!(matches!(md.subscribe(&[Symbol::new("XAU/USD")]), Err(VenueError::UnknownInstrument(_))));
     }
 }

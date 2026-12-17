@@ -138,6 +138,27 @@ Orders. Idempotent placement across failover (a client's request id → our ClOr
 state), and reconciliation after a GapFill covered orders, need durable order state. The
 `OrderTracker` in `tolmach-model` is the in-memory core; a durable store (Postgres) wraps it.
 
+## Orders (`OrderRouter`)
+
+* The router issues ClOrdIDs: 16 characters of `[0-9a-z]` from milliseconds and a counter.
+* `(owner, client_id)` is the idempotency key; a repeat returns the existing order.
+* An order is handed to a venue session only if this replica is that session's ready leader.
+  A command never waits in a queue: a queued order could reach the venue minutes later, after
+  a failover, which is worse than a clear refusal.
+* Executions, cancel rejects and venue rejects are matched back by ClOrdID (or OrigClOrdID for
+  cancels) and published to the owner only.
+* State lives in `OrderTracker`, in memory. Next: a durable order store, order forwarding from
+  standby replicas to the leader, and reconciliation (order status requests) after a failover
+  or a GapFill that covered orders.
+
+## Authentication
+
+Bearer tokens, compared by SHA-256; the config holds hashes or paths to Secret files. Each token
+carries instrument patterns (`*`, `venue:*`, `venue:SYMBOL`, `*:SYMBOL`) and the venues it may
+trade on. Browsers present the token as a WebSocket subprotocol (`bearer.<token>`) next to
+`tolmach.v1`, which the server selects. Standby replicas use `server.relay_token_file` when they
+relay from the leader.
+
 ## Fan-out (`Hub` and the WebSocket front)
 
 * One topic per `venue:symbol`: latest update + `tokio::sync::broadcast`. Publishing is
@@ -163,10 +184,10 @@ state), and reconciliation after a GapFill covered orders, need durable order st
 
 ## Roadmap
 
-* Order entry through the gateway API (with a durable order store), and live tests on the
-  Binance testnet and LMAX demo.
+* A durable order store; standbys forwarding order requests to the leader; reconciliation
+  after failover.
 * Hot-hot replicas for venues that allow concurrent sessions (Binance): zero-gap failover.
 * Make-before-break reconnect on venue maintenance notices.
-* Authentication for WebSocket clients; per-client instrument entitlements.
+* Short-lived signed tokens (JWT/PASETO) next to static tokens; mTLS.
 * gRPC/Connect API next to WebSocket; Prometheus histograms for wire and fan-out latency.
 * More venues.

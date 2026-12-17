@@ -6,7 +6,7 @@
 //! tolmach watch  ws://host:8080/ws   print quotes and measure end-to-end latency
 //! ```
 
-use tolmach_server::{config, relay, ws};
+use tolmach_server::{auth, config, relay, ws};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,6 +51,9 @@ enum Cmd {
     Watch {
         #[arg(default_value = "ws://127.0.0.1:8080/ws")]
         url: String,
+        /// File with a bearer token (needed when the gateway uses tokens).
+        #[arg(long, env = "TOLMACH_TOKEN_FILE")]
+        token_file: Option<PathBuf>,
         /// Instrument keys (`venue:SYMBOL`), default all.
         #[arg(short, long)]
         keys: Vec<String>,
@@ -61,6 +64,60 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
+    /// Tokens for `[[auth.token]]`.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+    /// Place or cancel an order through a running gateway and print what comes back.
+    Order {
+        #[arg(long, default_value = "ws://127.0.0.1:8080/ws")]
+        url: String,
+        #[arg(long, env = "TOLMACH_TOKEN_FILE")]
+        token_file: PathBuf,
+        #[command(subcommand)]
+        cmd: OrderCmd,
+        /// Seconds to wait for venue answers.
+        #[arg(long, default_value_t = 15, global = true)]
+        wait: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Print a new random token and the SHA-256 to put in the config.
+    New,
+}
+
+#[derive(Subcommand)]
+enum OrderCmd {
+    Place {
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        venue: String,
+        #[arg(long)]
+        symbol: String,
+        /// buy or sell
+        #[arg(long)]
+        side: String,
+        #[arg(long)]
+        qty: String,
+        /// limit or market
+        #[arg(long, default_value = "limit")]
+        r#type: String,
+        #[arg(long)]
+        price: Option<String>,
+        /// gtc, ioc, fok, day
+        #[arg(long)]
+        tif: Option<String>,
+    },
+    Cancel {
+        #[arg(long)]
+        client_id: String,
+    },
+    /// List this token's orders.
+    List,
 }
 
 fn registry() -> Registry {
@@ -82,7 +139,15 @@ async fn main() -> Result<()> {
             init_tracing(false);
             check(Config::load(&config)?)
         }
-        Cmd::Watch { url, keys, seconds, quiet } => watch_cmd(url, keys, seconds, quiet).await,
+        Cmd::Watch { url, token_file, keys, seconds, quiet } => watch_cmd(url, token_file, keys, seconds, quiet).await,
+        Cmd::Token { cmd: TokenCmd::New } => {
+            let (token, hash) = auth::new_token();
+            println!("token:  {token}");
+            println!("sha256: {hash}");
+            eprintln!("Give the token to the client; put only the sha256 in [[auth.token]].");
+            Ok(())
+        }
+        Cmd::Order { url, token_file, cmd, wait } => order_cmd(url, token_file, cmd, wait).await,
     }
 }
 
@@ -162,6 +227,17 @@ async fn serve(cfg: Config) -> Result<()> {
     let reg = registry();
     let coord = coordinator(&cfg).await?;
     let hub = Hub::new(cfg.server.client_lag);
+    let authenticator = auth::Authenticator::from_config(&cfg.auth)?;
+    let relay_token = match &cfg.server.relay_token_file {
+        Some(f) => Some(
+            std::fs::read_to_string(config::expand_home(f))
+                .with_context(|| format!("relay token {f}"))?
+                .trim()
+                .to_string(),
+        ),
+        None => None,
+    };
+    let router = tolmach_engine::OrderRouter::new();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut statuses = Vec::new();
     let mut tasks = Vec::new();
@@ -176,6 +252,9 @@ async fn serve(cfg: Config) -> Result<()> {
         let (driver, handle) = SessionDriver::new(spec, venue, hub.clone(), coord.clone(), DriverOptions::default())
             .with_context(|| format!("session {}", s.name))?;
         statuses.push(handle.status.clone());
+        if let Some(tx) = handle.orders.clone() {
+            router.attach(&s.venue, tx, handle.order_events.subscribe(), handle.status.clone());
+        }
         tasks.push(tokio::spawn(driver.run(stop_rx.clone())));
         if cfg.coordination.mode == CoordinationMode::Kubernetes && s.role == Role::MarketData {
             tasks.push(tokio::spawn(relay::run(
@@ -183,6 +262,7 @@ async fn serve(cfg: Config) -> Result<()> {
                 handle.status.clone(),
                 hub.clone(),
                 cfg.server.advertise.clone(),
+                relay_token.clone(),
                 stop_rx.clone(),
             )));
         }
@@ -193,6 +273,8 @@ async fn serve(cfg: Config) -> Result<()> {
         metrics: Default::default(),
         serving: false.into(),
         identity: cfg.identity(),
+        auth: authenticator,
+        orders: router,
     });
     info!(listen = %cfg.server.listen, identity = %cfg.identity(), sessions = cfg.sessions.len(), "tolmach serving");
     state.serving.store(true, Ordering::Release);
@@ -232,10 +314,64 @@ async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
-async fn watch_cmd(url: String, keys: Vec<String>, seconds: Option<u64>, quiet: bool) -> Result<()> {
+async fn connect(
+    url: &str,
+    token_file: Option<&PathBuf>,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url.into_client_request()?;
+    if let Some(f) = token_file {
+        let t = std::fs::read_to_string(f).with_context(|| format!("token file {}", f.display()))?;
+        req.headers_mut().insert("authorization", format!("Bearer {}", t.trim()).parse()?);
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.with_context(|| format!("connecting to {url}"))?;
+    Ok(ws)
+}
+
+async fn order_cmd(url: String, token_file: PathBuf, cmd: OrderCmd, wait: u64) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.with_context(|| format!("connecting to {url}"))?;
+    let mut ws = connect(&url, Some(&token_file)).await?;
+    let (op, client_id) = match cmd {
+        OrderCmd::Place { client_id, venue, symbol, side, qty, r#type, price, tif } => (
+            serde_json::json!({"op":"place","client_id":client_id,"venue":venue,"symbol":symbol,"side":side,
+                               "qty":qty,"type":r#type,"price":price,"tif":tif}),
+            Some(client_id),
+        ),
+        OrderCmd::Cancel { client_id } => (serde_json::json!({"op":"cancel","client_id":client_id}), Some(client_id)),
+        OrderCmd::List => (serde_json::json!({"op":"orders"}), None),
+    };
+    ws.send(Message::Text(op.to_string().into())).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+    while let Ok(Some(m)) = tokio::time::timeout_at(deadline, ws.next()).await {
+        let Message::Text(t) = m? else { continue };
+        let v: serde_json::Value = serde_json::from_str(t.as_str())?;
+        let kind = v["type"].as_str().unwrap_or_default();
+        if matches!(kind, "status" | "quote") {
+            continue;
+        }
+        if client_id.is_some() && v["client_id"].as_str() != client_id.as_deref() {
+            continue;
+        }
+        println!("{} {}", chrono::Utc::now().format("%H:%M:%S%.3f"), t.as_str());
+        let final_status = matches!(v["status"].as_str(), Some("filled" | "canceled" | "rejected" | "expired"));
+        if kind == "orders" || kind == "error" || kind == "rejected" || kind == "cancel_rejected" || final_status {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn watch_cmd(
+    url: String,
+    token_file: Option<PathBuf>,
+    keys: Vec<String>,
+    seconds: Option<u64>,
+    quiet: bool,
+) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut ws = connect(&url, token_file.as_ref()).await?;
     let keys = if keys.is_empty() { vec!["*".to_string()] } else { keys };
     ws.send(Message::Text(serde_json::json!({"op":"subscribe","keys":keys}).to_string().into())).await?;
     let deadline = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));

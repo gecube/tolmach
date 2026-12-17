@@ -10,6 +10,14 @@ listen = "0.0.0.0:8080"
 [coordination]
 mode = "single"                   # or "kubernetes" (Leases; see deploy/kubernetes)
 
+[auth]
+mode = "none"                     # "tokens" to require bearer tokens
+# [[auth.token]]
+# name = "desk"                   # order owner
+# sha256 = "..."                  # `tolmach token new` prints a token and its hash
+# allow = ["*"]                   # or "lmax:*", "binance:BTC/USDT", "*:EUR/USD"
+# orders = ["binance"]            # venues this token may trade on
+
 # Binance Spot testnet market data. Register an Ed25519 public key at
 # https://testnet.binance.vision/ and store the API key and the private key in files.
 [[session]]
@@ -25,6 +33,18 @@ credentials.api_key = { file = "~/.config/tolmach/binance-api-key" }
 credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
 # options.depth = "1"             # 1 = book ticker; >1 = price levels
 
+# Binance Spot testnet order entry (the same keys).
+# [[session]]
+# name = "binance-oe"
+# venue = "binance"
+# role = "orders"
+# host = "fix-oe.testnet.binance.vision"
+# port = 9000
+# sender_comp_id = "auto"
+# target_comp_id = "SPOT"
+# credentials.api_key = { file = "~/.config/tolmach/binance-api-key" }
+# credentials.private_key_pem = { file = "~/.config/tolmach/binance-ed25519.pem" }
+
 # LMAX Global demo market data (ask LMAX to enable FIX on your demo account).
 [[session]]
 name = "lmax-md"
@@ -36,7 +56,8 @@ sender_comp_id = "your-lmax-username"
 target_comp_id = "LMXBDM"
 symbols = ["EUR/USD"]
 credentials.password = { env = "LMAX_PASSWORD" }
-# More instruments: LMAX identifies them by SecurityID.
+# The 17 major pairs (4001-4017) are built in. Others by SecurityID, from LMAX's published
+# lists, e.g. https://assets.lmaxstatic.com/csv/LMAXGlobal-uk-Instruments-LD4.csv
 # [[session.instruments]]
-# symbol = "GBP/USD"
-# security_id = "..."
+# symbol = "NZD/USD"
+# security_id = "100613"

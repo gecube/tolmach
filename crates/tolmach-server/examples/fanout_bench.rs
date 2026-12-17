@@ -35,6 +35,8 @@ async fn main() {
         metrics: Default::default(),
         serving: true.into(),
         identity: "bench".into(),
+        auth: tolmach_server::auth::Authenticator::from_config(&Default::default()).unwrap(),
+        orders: tolmach_engine::OrderRouter::new(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

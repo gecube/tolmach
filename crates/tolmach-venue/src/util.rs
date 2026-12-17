@@ -179,7 +179,8 @@ pub fn execution(venue: &VenueId, msg: &Message, symbol: Option<Symbol>) -> Opti
         last_px: decimal(msg.get(tags::LAST_PX)),
         cum_qty: decimal(msg.get(tags::CUM_QTY)),
         leaves_qty: decimal(msg.get(tags::LEAVES_QTY)),
-        avg_px: decimal(msg.get(tags::AVG_PX)),
+        // Venues send AvgPx=0 before any fill; that is "no price", not zero.
+        avg_px: decimal(msg.get(tags::AVG_PX)).filter(|p| !p.is_zero()),
         text: msg.get(tags::TEXT).map(str::to_string),
         transact_time: msg.get(tags::TRANSACT_TIME).and_then(tolmach_fix::parse_utc_timestamp),
     })

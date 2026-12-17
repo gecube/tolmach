@@ -1,6 +1,7 @@
 //! The `tolmach` gateway as a library: configuration, the HTTP/WebSocket front and the
 //! follower relay. The `tolmach` binary is a thin CLI over this.
 
+pub mod auth;
 pub mod config;
 pub mod relay;
 pub mod ws;

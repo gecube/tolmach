@@ -20,6 +20,8 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub coordination: CoordinationConfig,
+    #[serde(default)]
+    pub auth: crate::auth::AuthConfig,
     #[serde(rename = "session", default)]
     pub sessions: Vec<SessionConfig>,
 }
@@ -36,11 +38,19 @@ pub struct ServerConfig {
     /// Updates a WebSocket client may lag behind before it is conflated.
     #[serde(default = "default_lag")]
     pub client_lag: usize,
+    /// Token a standby presents to the leader when relaying (needed with `auth.mode = "tokens"`).
+    pub relay_token_file: Option<String>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { listen: default_listen(), identity: None, advertise: None, client_lag: default_lag() }
+        Self {
+            listen: default_listen(),
+            identity: None,
+            advertise: None,
+            client_lag: default_lag(),
+            relay_token_file: None,
+        }
     }
 }
 
@@ -175,8 +185,21 @@ pub fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// Expands `${VAR}` and `${VAR:-default}`.
+/// Expands `${VAR}` and `${VAR:-default}`. Comment lines are left alone, so a config can
+/// document the syntax.
 pub fn expand_env(text: &str) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            out.push_str(line);
+        } else {
+            out.push_str(&expand_line(line)?);
+        }
+    }
+    Ok(out)
+}
+
+fn expand_line(text: &str) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("${") {
@@ -241,7 +264,9 @@ impl SessionConfig {
                 credentials,
                 options: {
                     let mut o = self.options.clone();
-                    o.entry("replica".into()).or_insert_with(|| replica.to_string());
+                    // Unique per replica *and* session: venues such as Binance require distinct
+                    // SenderCompIDs across all of an account's active sessions.
+                    o.entry("replica".into()).or_insert_with(|| format!("{replica}/{}", self.name));
                     o
                 },
                 instruments: self.instruments.clone(),
@@ -304,6 +329,15 @@ security_id = "4002"
         assert_eq!(spec.settings.instruments[0].fields["security_id"], "4002");
         assert!(spec.endpoint.tls);
         assert!(!format!("{:?}", spec.settings).contains("s3cret"), "secrets never in Debug output");
+    }
+
+    #[test]
+    fn comments_are_not_expanded() {
+        let cfg = Config::parse(
+            "# ${UNSET_IN_A_COMMENT} is fine here\n[server]\nlisten = \"${TOLMACH_UNSET_PORT:-0.0.0.0:9}\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.server.listen, "0.0.0.0:9");
     }
 
     #[test]

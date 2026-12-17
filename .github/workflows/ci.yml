@@ -38,13 +38,13 @@ jobs:
       - run: cargo test --workspace --locked
 
   msrv-core:
-    name: MSRV 1.85 (core crates)
+    name: MSRV 1.85 (all but kube-based crates)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p tolmach-fix -p tolmach-session -p tolmach-model -p tolmach-venue -p tolmach-venue-binance -p tolmach-venue-lmax
+      - run: cargo check --locked -p tolmach-fix -p tolmach-session -p tolmach-model -p tolmach-venue -p tolmach-venue-binance -p tolmach-venue-lmax -p tolmach-engine
 
   docker:
     runs-on: ubuntu-latest

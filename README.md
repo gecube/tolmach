@@ -46,21 +46,64 @@ the LMAX Global demo (ask LMAX to enable FIX on a demo account).
 
 ```jsonc
 // client → server
-{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}   // "*" for everything
+{"op":"subscribe","keys":["lmax:EUR/USD","binance:BTC/USDT"]}   // "*": everything the token may see
 {"op":"unsubscribe","keys":["binance:BTC/USDT"]}
 {"op":"list"}
 {"op":"ping","id":1}
+{"op":"place","client_id":"c1","venue":"binance","symbol":"BTC/USDT","side":"buy",
+ "qty":"0.001","type":"limit","price":"30000","tif":"gtc"}
+{"op":"cancel","client_id":"c1"}
+{"op":"orders"}
 
 // server → client: the latest quote at once, then every update as it is decoded
 {"type":"quote","venue":"lmax","symbol":"EUR/USD","bid":"1.06767","bid_size":"150",
  "ask":"1.06772","ask_size":"300","tradable":true,
  "venue_time":"2026-12-17T04:34:33.957000Z","recv_time":"2026-12-17T04:34:34.686120Z","seq":42}
 {"type":"status","feed":{"session":"lmax-md","venue":"lmax","state":"live","role":"leader"}}
+{"type":"ack","op":"place","client_id":"c1","cl_ord_id":"00000w7wnga8cdmo","duplicate":false}
+{"type":"execution","client_id":"c1","status":"filled","symbol":"BTC/USDT","last_px":"45095",
+ "avg_px":"45095","cum_qty":"0.0003","order_id":"5345599",...}
 ```
 
 No polling and no batching timer: an update is pushed the moment it is decoded. Each update
 is serialised once and the same bytes go to every subscriber. A client that cannot keep up
 skips to the newest quote per instrument instead of slowing anyone else down.
+
+## Tokens and entitlements
+
+```toml
+[auth]
+mode = "tokens"            # "none": anyone reads everything, nobody trades
+
+[[auth.token]]
+name = "desk"              # also the order owner
+sha256 = "9f2c…"           # from `tolmach token new`; or file = "/var/run/secrets/…"
+allow = ["lmax:*", "binance:BTC/USDT"]
+orders = ["binance"]       # venues this token may trade on
+```
+
+Clients send `Authorization: Bearer <token>`; browsers, which cannot set headers on a
+WebSocket, offer the subprotocols `tolmach.v1, bearer.<token>`. Only hashes live in the
+config. Subscriptions outside a token's `allow` list come back as `denied`.
+
+## Orders
+
+The gateway issues ClOrdIDs (16 characters, fit for every bundled venue), so clients sharing a
+venue session never collide. `client_id` is the client's idempotency key: placing the same one
+twice returns the existing order instead of sending a second. Executions go only to the token
+that placed the order.
+
+```sh
+tolmach order --token-file desk.token place --client-id c1 --venue binance \
+  --symbol BTC/USDT --side buy --qty 0.001 --type limit --price 30000
+tolmach order --token-file desk.token cancel --client-id c1
+tolmach order --token-file desk.token list
+```
+
+Tested live: limit, cancel and market fill on the Binance Spot testnet; limit, venue reject
+(`OUTSIDE_ALLOWED_PRICE_RANGE`) and cancel on the LMAX demo. Order state is in memory for
+now: orders are accepted only by the replica leading the venue's order session, and a
+failover forgets open orders until a durable order store lands (see the roadmap).
 
 ## Venue quirks handled
 
@@ -70,9 +113,11 @@ skips to the newest quote per instrument instead of slowing anyone else down.
 | Binance | ResendRequest not supported: gaps are accepted, the next book update supersedes | `GapPolicy::Accept` |
 | Binance | Zero-padded BodyLength (`9=0000113`), microsecond timestamps, custom tags | codec, adapter |
 | Binance | News (35=B) announces maintenance: reconnect before being cut off | `SessionHooks::inspect` |
-| Binance | SenderCompID `^[a-zA-Z0-9-_]{1,8}$`, blocked for 2×HeartBtInt after an unclean end: per-replica `auto` ids | `sender_comp_id` |
+| Binance | SenderCompID `^[a-zA-Z0-9-_]{1,8}$`, unique across the account's sessions, blocked for 2×HeartBtInt after an unclean end: `auto` ids per replica and session | `sender_comp_id` |
+| Binance | No AvgPx on executions: computed from CumQuoteQty (25017) | `BinanceOrders` |
 | LMAX | 553/554 logon, ResetSeqNumFlag=Y on every logon | `LmaxHooks` |
-| LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); quantities in contracts | adapter |
+| LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); the 17 majors built in; quantities in contracts; no SecurityListRequest | adapter |
+| LMAX | Limit prices far from the market are refused (`OUTSIDE_ALLOWED_PRICE_RANGE`) | passed through as `rejected` |
 | any | Venue restarts sequence numbers at a daily break **without** ResetSeqNumFlag | `Schedule::resetting_at_break` |
 | any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | settle window + `PeerResendRequest` re-subscribe |
 
