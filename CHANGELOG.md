@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Deribit** venue plugin (`tolmach-venue-deribit`, feature `deribit`, registered in the
+  gateway): market data over FIX 4.4 from `fix-test.deribit.com` and `fix.deribit.com`. Logon
+  signed with the API key's Client ID and secret; full refreshes of 1, 10 or 20 levels, or the
+  whole book incrementally (option `incremental`). No order entry yet.
+
 ## 0.2.2 — 2026-12-17
 
 - **Live page: what is stale and what is only quiet.** A row turns grey when no feed of its

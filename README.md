@@ -18,12 +18,12 @@ docker run ghcr.io/gecube/tolmach:0.2.2    # the gateway (linux/amd64, linux/arm
 
 | Crate | What it gives you |
 |---|---|
-| `tolmach` | One dependency for the building blocks below (re-exports; features `lmax`, `binance`). |
+| `tolmach` | One dependency for the building blocks below (re-exports; features `lmax`, `binance`, `deribit`). |
 | `tolmach-fix` | FIX tag=value codec. Zero-copy messages, streaming framer with resync, length-prefixed data fields. Tolerant where venues differ (zero-padded BodyLength, any SendingTime precision), strict where it matters (BodyLength and CheckSum). |
 | `tolmach-session` | The FIX session layer as a **sans-IO state machine**: logon/logout, heartbeats, test requests, gap detection, ResendRequest/GapFill, sequence resets, trading schedules with daily breaks. No sockets, no clock: every venue quirk and every production incident becomes a deterministic unit test. |
 | `tolmach-model` | Venue-neutral types: `Quote`, an L2 `Book`, `NewOrder`/`Execution`, an `OrderTracker`. |
 | `tolmach-venue` | The plugin contract: a venue supplies session parts (config, hooks, schedule) and adapters for market data and order entry. |
-| `tolmach-venue-binance`, `tolmach-venue-lmax` | Venue plugins. Your own venue is a crate implementing `Venue`, in or out of this tree. |
+| `tolmach-venue-binance`, `tolmach-venue-lmax`, `tolmach-venue-deribit` | Venue plugins. Your own venue is a crate implementing `Venue`, in or out of this tree. |
 | `tolmach-engine` | Runtime: session drivers with reconnect and schedules, a quote fan-out hub, replica coordination with fencing. |
 | `tolmach-coord-k8s` | Leader election on Kubernetes Leases; session state rides along, so quotes need no database. |
 | `tolmach-store-pg` | Postgres order store: orders survive failover, idempotency enforced by the database. |
@@ -54,9 +54,10 @@ the token and cannot send anything upstream. Its feed bar adds `upstream`, live 
 tolmach view wss://gateway:8080/ws --token-file view.token --ca-file ca.crt --listen 0.0.0.0:8081
 ```
 
-Both bundled venues have free test environments: the
-[Binance Spot testnet](https://testnet.binance.vision/) (register an Ed25519 public key) and
-the LMAX Global demo (ask LMAX to enable FIX on a demo account).
+The bundled venues have free test environments: the
+[Binance Spot testnet](https://testnet.binance.vision/) (register an Ed25519 public key), the
+LMAX Global demo (ask LMAX to enable FIX on a demo account) and the
+[Deribit testnet](https://test.deribit.com/) (an API key; market data only in tolmach).
 
 ## WebSocket protocol
 
@@ -155,6 +156,9 @@ Logout, and the new leader learnt that from the venue.
 | LMAX | Numeric instruments (SecurityID + SecurityIDSource 8); the 17 majors built in; quantities in contracts; no SecurityListRequest | adapter |
 | LMAX | Limit prices far from the market are refused (`OUTSIDE_ALLOWED_PRICE_RANGE`) | passed through as `rejected` |
 | LMAX | Open orders are cancelled when the session logs out (demo); OrderStatusRequest refuses OrderID (37); its answer carries LMAX's ClOrdID in 11 and ours in 41 | reconciliation, `status_request` |
+| Deribit | Logon signed: RawData (96) `<ms timestamp>.<base64 nonce>` with a strictly increasing timestamp, Password (554) `base64(sha256(RawData ++ client_secret))`, Client ID in 553; TargetCompID `DERIBITSERVER` | `DeribitHooks` |
+| Deribit | Only two subscriptions: full refreshes of 1, 10 or 20 levels, or incremental over the whole book (option `incremental`); instrument names as Deribit's own (`BTC-PERPETUAL`), spot `BTC/USDC` as `BTC_USDC` | adapter |
+| Deribit | MDEntryDate (272) is a full UTCTimestamp, not a date | adapter |
 | any | Venue restarts sequence numbers at a daily break **without** ResetSeqNumFlag | `Schedule::resetting_at_break` |
 | any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | settle window + `PeerResendRequest` re-subscribe |
 

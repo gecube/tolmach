@@ -152,6 +152,7 @@ pub fn default_registry() -> Registry {
     let mut r = Registry::new();
     r.register(tolmach_venue_lmax::Lmax::arc());
     r.register(tolmach_venue_binance::Binance::arc());
+    r.register(tolmach_venue_deribit::Deribit::arc());
     r
 }
 

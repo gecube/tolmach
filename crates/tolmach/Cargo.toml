@@ -11,9 +11,10 @@ categories.workspace = true
 readme.workspace = true
 
 [features]
-default = ["lmax", "binance"]
+default = ["lmax", "binance", "deribit"]
 lmax = ["dep:tolmach-venue-lmax"]
 binance = ["dep:tolmach-venue-binance"]
+deribit = ["dep:tolmach-venue-deribit"]
 
 [dependencies]
 tolmach-fix = { workspace = true }
@@ -23,3 +24,4 @@ tolmach-venue = { workspace = true }
 tolmach-engine = { workspace = true }
 tolmach-venue-lmax = { workspace = true, optional = true }
 tolmach-venue-binance = { workspace = true, optional = true }
+tolmach-venue-deribit = { workspace = true, optional = true }

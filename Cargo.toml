@@ -22,6 +22,7 @@ tolmach-coord-k8s = { path = "crates/tolmach-coord-k8s", version = "0.2.2" }
 tolmach-store-pg = { path = "crates/tolmach-store-pg", version = "0.2.2" }
 tolmach-venue-lmax = { path = "venues/tolmach-venue-lmax", version = "0.2.2" }
 tolmach-venue-binance = { path = "venues/tolmach-venue-binance", version = "0.2.2" }
+tolmach-venue-deribit = { path = "venues/tolmach-venue-deribit", version = "0.2.2" }
 
 [profile.release]
 lto = "thin"
