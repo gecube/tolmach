@@ -169,6 +169,10 @@ fn init_tracing(json: bool) {
 
 fn check(cfg: Config, reg: &Registry) -> Result<()> {
     for s in &cfg.sessions {
+        if !s.enabled {
+            println!("{}: disabled", s.name);
+            continue;
+        }
         let spec = s.to_spec(&cfg.identity())?;
         let venue = reg
             .get(&s.venue)
@@ -289,7 +293,12 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
     let mut statuses = Vec::new();
     let mut wire = Vec::new();
     let mut tasks = Vec::new();
-    for s in &cfg.sessions {
+    for s in cfg.sessions.iter().filter(|s| {
+        if !s.enabled {
+            info!(session = %s.name, "disabled in the configuration: not started");
+        }
+        s.enabled
+    }) {
         let spec = s.to_spec(&cfg.identity())?;
         let venue = reg.get(&s.venue).with_context(|| format!("unknown venue {}", s.venue))?;
         let keys: Vec<InstrumentKey> = spec

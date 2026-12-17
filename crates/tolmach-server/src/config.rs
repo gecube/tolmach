@@ -142,6 +142,10 @@ fn d2() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct SessionConfig {
     pub name: String,
+    /// `false` keeps the session configured but not started, e.g. until a cut-over from
+    /// another client that holds the venue's only CompIDs.
+    #[serde(default = "yes")]
+    pub enabled: bool,
     pub venue: String,
     pub role: Role,
     pub host: String,
