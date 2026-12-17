@@ -74,3 +74,18 @@ credentials.password = { env = "LMAX_PASSWORD" }
 # [[session.instruments]]
 # symbol = "NZD/USD"
 # security_id = "100613"
+
+# Deribit testnet market data. Create an API key at https://test.deribit.com/ (Account >
+# Security > API) and store its Client ID and Client Secret in files. Instruments are Deribit's
+# names; options: depth = "1" | "10" | "20" (full refreshes), or incremental = "true".
+# [[session]]
+# name = "deribit-md"
+# venue = "deribit"
+# role = "market-data"
+# host = "fix-test.deribit.com"
+# port = 9883
+# sender_comp_id = "tolmach-md"
+# target_comp_id = "DERIBITSERVER"
+# symbols = ["BTC-PERPETUAL", "ETH-PERPETUAL"]
+# credentials.client_id = { file = "~/.config/tolmach/deribit-client-id" }
+# credentials.client_secret = { file = "~/.config/tolmach/deribit-client-secret" }

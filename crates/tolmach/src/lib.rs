@@ -8,7 +8,8 @@
 //! * [`model`] — venue-neutral quotes, books, orders, executions;
 //! * [`venue`] — the venue plugin contract;
 //! * [`engine`] — session drivers, quote fan-out, replica coordination, order routing;
-//! * [`lmax`], [`binance`] — bundled venue plugins (features `lmax`, `binance`).
+//! * [`lmax`], [`binance`], [`deribit`] — bundled venue plugins (features `lmax`, `binance`,
+//!   `deribit`).
 //!
 //! The gateway binary lives in `tolmach-server`; the Kubernetes coordinator and the Postgres
 //! order store in `tolmach-coord-k8s` and `tolmach-store-pg`.
@@ -21,5 +22,7 @@ pub use tolmach_venue as venue;
 
 #[cfg(feature = "binance")]
 pub use tolmach_venue_binance as binance;
+#[cfg(feature = "deribit")]
+pub use tolmach_venue_deribit as deribit;
 #[cfg(feature = "lmax")]
 pub use tolmach_venue_lmax as lmax;

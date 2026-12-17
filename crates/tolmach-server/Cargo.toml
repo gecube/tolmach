@@ -27,6 +27,7 @@ tolmach-venue = { workspace = true }
 tolmach-engine = { workspace = true }
 tolmach-venue-lmax = { workspace = true }
 tolmach-venue-binance = { workspace = true }
+tolmach-venue-deribit = { workspace = true }
 axum = { version = "0.8.9", features = ["ws"] }
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }

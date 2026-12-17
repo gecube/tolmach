@@ -2994,6 +2994,7 @@ dependencies = [
  "tolmach-session",
  "tolmach-venue",
  "tolmach-venue-binance",
+ "tolmach-venue-deribit",
  "tolmach-venue-lmax",
 ]
 
@@ -3088,6 +3089,7 @@ dependencies = [
  "tolmach-store-pg",
  "tolmach-venue",
  "tolmach-venue-binance",
+ "tolmach-venue-deribit",
  "tolmach-venue-lmax",
  "toml",
  "tower-service",
@@ -3154,6 +3156,21 @@ dependencies = [
  "rust_decimal",
  "serde_json",
  "tokio",
+ "tolmach-fix",
+ "tolmach-model",
+ "tolmach-session",
+ "tolmach-venue",
+]
+
+[[package]]
+name = "tolmach-venue-deribit"
+version = "0.2.1"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "getrandom 0.4.4",
+ "rust_decimal",
+ "sha2",
  "tolmach-fix",
  "tolmach-model",
  "tolmach-session",
