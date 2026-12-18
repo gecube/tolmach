@@ -23,7 +23,7 @@ use tolmach_model::InstrumentKey;
 use tolmach_model::Symbol;
 use tolmach_model::md::MdEvent;
 use tolmach_model::order::{CancelOrder, NewOrder, OrderEvent};
-use tolmach_session::{Now, Output, SeqNums, Session, SessionEvent, State};
+use tolmach_session::{Now, Output, SeqNums, Session, SessionEvent, State, expected_seq_num};
 use tolmach_venue::{
     MarketDataAdapter, OrderAdapter, Role as SessionRole, SessionParts, SessionSettings, Venue, VenueError,
 };
@@ -387,6 +387,12 @@ impl SessionDriver {
                     early.notify_one();
                 }
             }
+            // The Logon is not held by the out-ceiling, and a refused Logon may have moved
+            // next_out past it (the venue named the number it expects). Persist a ceiling above
+            // next_out first, so a successor can never reuse a number we send.
+            if !self.ceiling_above_next_out(&shared, &early, &mut ceiling_rx, &lost, &lost_notify, shutdown).await {
+                break;
+            }
             self.set_state("connecting", None);
             let res = transport::connect(&self.spec.endpoint, self.opts.connect_timeout).await;
             let end = match res {
@@ -427,6 +433,43 @@ impl SessionDriver {
         let _ = stop_tx.send(true);
         let _ = renew.await;
         handover
+    }
+
+    /// Waits until the persisted out-ceiling is above `next_out`, asking the renew loop for a
+    /// higher one when it is not. Returns false when the lease is lost or we shut down first.
+    async fn ceiling_above_next_out(
+        &self,
+        shared: &Arc<Mutex<Shared>>,
+        early: &Arc<Notify>,
+        ceiling_rx: &mut watch::Receiver<u64>,
+        lost: &Arc<AtomicBool>,
+        lost_notify: &Arc<Notify>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        loop {
+            if lost.load(Ordering::Acquire) || *shutdown.borrow() {
+                return false;
+            }
+            let (next_out, wait) = {
+                let mut s = shared.lock().unwrap();
+                let next_out = s.seq.next_out;
+                if next_out + self.opts.ceiling_block / 2 > s.persisted_ceiling {
+                    s.wanted_ceiling = s.wanted_ceiling.max(next_out + self.opts.ceiling_block);
+                    early.notify_one();
+                }
+                (next_out, next_out >= s.persisted_ceiling)
+            };
+            if !wait {
+                return true;
+            }
+            debug!(session = %self.spec.name, next_out, "waiting for an out-ceiling above next_out before the Logon");
+            tokio::select! {
+                _ = ceiling_rx.changed() => {}
+                _ = sleep_with_progress(Duration::from_millis(250), shared) => {}
+                _ = lost_notify.notified() => return false,
+                _ = shutdown.changed() => return false,
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -650,6 +693,11 @@ impl SessionDriver {
                         other => debug!(session = %self.spec.name, event = ?other, "session event"),
                     }
                     if let SessionEvent::LogonRejected { text } = &e {
+                        if let Some(n) = text.as_deref().and_then(expected_seq_num)
+                            && session.seq().next_out == n
+                        {
+                            info!(session = %self.spec.name, next_out = n, "venue named the MsgSeqNum it expects: the next Logon uses it");
+                        }
                         self.status.send_modify(|s| {
                             s.last_error = Some(format!("logon rejected: {}", text.clone().unwrap_or_default()))
                         });

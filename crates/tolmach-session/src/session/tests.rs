@@ -314,6 +314,66 @@ fn logon_rejected_by_logout() {
 }
 
 #[test]
+fn expected_seq_num_reads_the_common_wording() {
+    assert_eq!(expected_seq_num("MsgSeqNum too low, expecting 4321 but received 1"), Some(4321));
+    assert_eq!(expected_seq_num("msgseqnum TOO LOW, Expecting: 12"), Some(12));
+    assert_eq!(expected_seq_num("Logon rejected: MsgSeqNum too low, expecting 7 but received 3"), Some(7));
+    assert_eq!(expected_seq_num("MsgSeqNum too low, expecting 0 but received 1"), None);
+    assert_eq!(expected_seq_num("MsgSeqNum too low"), None);
+    assert_eq!(expected_seq_num("expecting 12"), None, "only for a MsgSeqNum too low");
+    assert_eq!(expected_seq_num("MsgSeqNum too high, expecting 12 but received 20"), None);
+    assert_eq!(expected_seq_num("MsgSeqNum too low, expecting 99999999999999999999999"), None);
+}
+
+#[test]
+fn logon_refused_for_a_low_seq_num_takes_the_expected_number() {
+    let mut s = session(cfg(), SeqNums::default());
+    s.on_connected(t0());
+    let text = "MsgSeqNum too low, expecting 4321 but received 1";
+    let out = s.on_message(peer("5", 90210, &format!("58={text}|")), t0());
+    assert!(events(&out).contains(&SessionEvent::LogonRejected { text: Some(text.into()) }));
+    assert_eq!(s.state(), State::Disconnected);
+    assert_eq!(s.seq(), SeqNums { next_in: 1, next_out: 4321 }, "next_in stays: the resend fills it");
+
+    // The next connection logs on at the expected number.
+    let out = s.on_connected(t0());
+    assert_eq!(sent(&out)[0].seq_num(), Some(4321));
+    s.on_message(peer("A", 90211, "98=0|108=30|"), t0());
+    assert_eq!(s.state(), State::LoggedOn);
+}
+
+#[test]
+fn logon_refused_by_a_reject_naming_the_expected_number() {
+    let mut s = session(cfg(), SeqNums { next_in: 5, next_out: 3 });
+    s.on_connected(t0());
+    let out = s.on_message(peer("3", 5, "45=3|58=MsgSeqNum too low, expecting 40 but received 3|"), t0());
+    assert!(matches!(events(&out)[..], [SessionEvent::LogonRejected { .. }]));
+    assert_eq!(s.seq().next_out, 40);
+
+    // A Reject that names no number is still a protocol error before Logon.
+    let mut s = session(cfg(), SeqNums::default());
+    s.on_connected(t0());
+    let out = s.on_message(peer("3", 1, "45=1|58=Required tag missing|"), t0());
+    assert!(disconnect_reason(&out).unwrap().contains("expected Logon, got 35=3"));
+    assert_eq!(s.seq().next_out, 2);
+}
+
+#[test]
+fn logon_refusal_never_lowers_next_out_and_is_ignored_under_reset_on_logon() {
+    let mut s = session(cfg(), SeqNums { next_in: 1, next_out: 500 });
+    s.on_connected(t0());
+    s.on_message(peer("5", 1, "58=MsgSeqNum too low, expecting 20 but received 500|"), t0());
+    assert_eq!(s.seq().next_out, 501, "a lower number is not taken");
+
+    let mut c = cfg();
+    c.reset_on_logon = true;
+    let mut s = session(c, SeqNums::default());
+    s.on_connected(t0());
+    s.on_message(peer("5", 1, "58=MsgSeqNum too low, expecting 20 but received 1|"), t0());
+    assert_eq!(s.seq().next_out, 2, "every Logon starts at 1 under reset_on_logon");
+}
+
+#[test]
 fn peer_reset_on_logon_resets_both_sides() {
     let mut s = session(cfg(), SeqNums { next_in: 50, next_out: 70 });
     s.on_connected(t0());

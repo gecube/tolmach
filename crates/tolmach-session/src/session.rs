@@ -165,6 +165,10 @@ pub enum SessionEvent {
     },
     /// Logged on, no gap outstanding, settle window over: application traffic flows.
     Ready,
+    /// The peer answered our Logon with a Logout, or with a Reject that names the MsgSeqNum
+    /// it expects. When the text names a number above ours ([`expected_seq_num`]), the
+    /// session has already taken it as `next_out`, so the next Logon goes out at it (except
+    /// under `reset_on_logon`, where every Logon starts at 1).
     LogonRejected {
         text: Option<String>,
     },
@@ -268,6 +272,19 @@ impl Conn {
             logout_sent_at: None,
         }
     }
+}
+
+/// Reads the MsgSeqNum a peer expects from the Text (58) of its refusal of our Logon, worded
+/// the common way: "MsgSeqNum too low, expecting 12 but received 1". That is the number after
+/// "expecting" in a text that says "MsgSeqNum too low", in any case. `None` for any other
+/// text, and for 0.
+pub fn expected_seq_num(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let rest = &lower[lower.find("msgseqnum too low")?..];
+    let rest = &rest[rest.find("expecting")? + "expecting".len()..];
+    let rest = rest.trim_start_matches([' ', ':']);
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok().filter(|n| *n >= 1)
 }
 
 /// One FIX session (one pair of CompIDs), sans-IO.
@@ -503,18 +520,31 @@ impl Session {
     }
 
     fn on_logon_reply(&mut self, msg: Message, seq: u64, now: Now) {
-        match msg.msg_type() {
-            "A" => {}
-            "5" => {
-                let text = msg.get(tags::TEXT).map(str::to_string);
-                self.event(SessionEvent::LogonRejected { text: text.clone() });
-                self.disconnect(&format!("logon rejected: {}", text.unwrap_or_default()));
-                return;
-            }
+        let text = msg.get(tags::TEXT).map(str::to_string);
+        let expected = text.as_deref().and_then(expected_seq_num);
+        // A Logout answering our Logon is a refusal; so is a Reject of it for its MsgSeqNum.
+        let refused = match msg.msg_type() {
+            "A" => false,
+            "5" => true,
+            "3" if expected.is_some() => true,
             other => {
                 self.disconnect(&format!("expected Logon, got 35={other}"));
                 return;
             }
+        };
+        if refused {
+            if let Some(n) = expected
+                && !self.cfg.reset_on_logon
+                && n > self.seq.next_out
+            {
+                // The peer expects a higher number than ours: our numbers are behind (a cold
+                // start, or another client used the CompID). Take its number, or every Logon
+                // would be refused the same way.
+                self.seq.next_out = n;
+            }
+            self.event(SessionEvent::LogonRejected { text: text.clone() });
+            self.disconnect(&format!("logon rejected: {}", text.unwrap_or_default()));
+            return;
         }
         let peer_reset = msg.get_flag(tags::RESET_SEQ_NUM_FLAG);
         if peer_reset {

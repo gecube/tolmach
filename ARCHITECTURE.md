@@ -63,6 +63,12 @@ Behaviour worth knowing:
   `Accept` (venues without resend support: jump and carry on).
 * **Out-ceiling.** The driver may cap outbound MsgSeqNum; messages at the cap wait until it
   is raised. This is what makes watermark-based failover safe (below).
+* **A Logon refused for a MsgSeqNum too low.** When the venue answers our Logon with a Logout
+  (or a Reject) whose text names the number it expects ("MsgSeqNum too low, expecting 4321
+  but received 1"), the session takes that number as `next_out`, so the next Logon goes out
+  at it. It never lowers `next_out`, and does nothing under `reset_on_logon`. This heals a
+  cold start (no lease state, or a lease from another epoch) and a CompID another client used
+  in between; `next_in` stays where it was and the venue gap-fills it.
 
 ### Schedules and silent resets
 
@@ -103,7 +109,9 @@ specification is under NDA belongs in a private crate that depends on tolmach.
    rustls with post-quantum key exchange); log on; subscribe (queued behind the ready gate).
 4. Run: decode → session → adapter → hub. Tick every 100 ms for timers and housekeeping.
 5. On disconnect: back off exponentially. If not ready for too long while the venue is open,
-   hand the lease over — the other replica may have the working network path.
+   hand the lease over — the other replica may have the working network path. Before the
+   next Logon, persist a ceiling above `next_out` if a refused Logon moved it past the old one
+   (the Logon itself is not held by the out-ceiling).
 
 ### Replicas per session: lease or independent
 
