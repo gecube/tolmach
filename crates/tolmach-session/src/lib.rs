@@ -19,5 +19,5 @@ pub use tolmach_fix::Precision;
 pub use schedule::{DailyBreak, Schedule, WeeklyWindow};
 pub use session::{
     GapPolicy, Hint, LogonContext, NoHooks, Now, Output, SendError, SeqNums, Session, SessionConfig, SessionEvent,
-    SessionHooks, State,
+    SessionHooks, State, expected_seq_num,
 };

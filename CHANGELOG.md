@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4 — 2026-12-18
+
+- **A Logon refused for a MsgSeqNum too low heals itself.** When the venue's Logout (or
+  Reject) answering our Logon says "MsgSeqNum too low, expecting N", the session takes N as
+  its next outbound number, and the driver persists an out-ceiling above it before it logs on
+  again. A cold start against a venue that keeps its numbers (no lease state, a lease from
+  another epoch, or a CompID another client used) no longer loops on refused Logons. Never
+  lowers `next_out`; not applied under `reset_on_logon`. New: `tolmach_session::expected_seq_num`.
+
 ## 0.2.3 — 2026-12-17
 
 - **Deribit** venue plugin (`tolmach-venue-deribit`, feature `deribit`, registered in the

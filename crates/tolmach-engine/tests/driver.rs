@@ -368,3 +368,182 @@ async fn partitioned_leader_fences_itself_before_the_standby_logs_on() {
     assert!(stats.logouts.load(Ordering::SeqCst) >= 1, "a said Logout when its lease ran out");
     assert_ne!(ha.status.borrow().state, "ready");
 }
+
+// ---------- a venue that keeps its numbers across connections ----------
+
+/// Like [`TestVenue`], but sequence numbers survive a reconnect (no ResetSeqNumFlag).
+struct KeepingVenue;
+
+impl Venue for KeepingVenue {
+    fn id(&self) -> &'static str {
+        "test"
+    }
+    fn session(&self, s: &SessionSettings) -> Result<SessionParts, VenueError> {
+        let mut parts = TestVenue.session(s)?;
+        parts.config.reset_on_logon = false;
+        Ok(parts)
+    }
+    fn market_data(&self, s: &SessionSettings) -> Result<Box<dyn MarketDataAdapter>, VenueError> {
+        TestVenue.market_data(s)
+    }
+}
+
+/// What the strict acceptor saw: the MsgSeqNum and time of every Logon it accepted or refused.
+#[derive(Default)]
+struct StrictStats {
+    /// The next MsgSeqNum the acceptor expects from the client, kept across connections.
+    expect_in: Mutex<u64>,
+    logons: Mutex<Vec<(u64, Instant, bool)>>,
+    quotes_sent: AtomicUsize,
+}
+
+/// An acceptor that, like most FIX venues, keeps sequence numbers across connections and
+/// refuses a Logon below the number it expects with "MsgSeqNum too low, expecting N".
+async fn strict_acceptor(expect_in: u64, venue_seq: u64) -> (u16, Arc<StrictStats>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stats = Arc::new(StrictStats { expect_in: Mutex::new(expect_in), ..Default::default() });
+    let st = stats.clone();
+    let out_seq = Arc::new(AtomicUsize::new(venue_seq as usize));
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(strict_serve(sock, st.clone(), out_seq.clone()));
+        }
+    });
+    (port, stats)
+}
+
+async fn strict_serve(sock: tokio::net::TcpStream, st: Arc<StrictStats>, out_seq: Arc<AtomicUsize>) {
+    let (mut rd, wr) = sock.into_split();
+    let wr = Arc::new(tokio::sync::Mutex::new(wr));
+    let send = {
+        let wr = wr.clone();
+        move |m: OutMsg, seq: u64, poss_dup: bool| {
+            let wr = wr.clone();
+            async move {
+                let mut header =
+                    vec![(49, b"VENUE".to_vec()), (56, b"CLIENT".to_vec()), (34, seq.to_string().into_bytes())];
+                if poss_dup {
+                    header.push((43, b"Y".to_vec()));
+                }
+                header.push((52, tolmach_fix::format_utc_timestamp(Utc::now(), Default::default()).into_bytes()));
+                let bytes = encode("FIX.4.4", &header, &m, &EncodeOptions::default());
+                let _ = wr.lock().await.write_all(&bytes).await;
+            }
+        }
+    };
+    let next = {
+        let out_seq = out_seq.clone();
+        move || out_seq.fetch_add(1, Ordering::SeqCst) as u64
+    };
+    let mut dec = Decoder::new(DecodeOptions::default());
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let n = match rd.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        dec.feed(&buf[..n]);
+        while let Ok(Some(m)) = dec.next_message() {
+            let seq = m.seq_num().unwrap();
+            if m.msg_type() == "A" {
+                let expected = *st.expect_in.lock().unwrap();
+                let ok = seq >= expected;
+                st.logons.lock().unwrap().push((seq, Instant::now(), ok));
+                if !ok {
+                    let text = format!("MsgSeqNum too low, expecting {expected} but received {seq}");
+                    send(OutMsg::new("5").with(58, text), next(), false).await;
+                    return;
+                }
+            }
+            *st.expect_in.lock().unwrap() = seq + 1;
+            match m.msg_type() {
+                "A" => send(OutMsg::new("A").with(98, 0).with(108, 1), next(), false).await,
+                "2" => {
+                    // Gap-fill whatever the client asks for: market data is never replayed.
+                    let begin = m.get_u64(7).unwrap();
+                    let new_seq = out_seq.load(Ordering::SeqCst) as u64;
+                    send(OutMsg::new("4").with(123, "Y").with(36, new_seq), begin, true).await;
+                }
+                "V" => {
+                    let sym = m.get(55).unwrap().to_string();
+                    for _ in 0..20 {
+                        let quote = OutMsg::new("W")
+                            .with(55, &sym)
+                            .with(268, 2)
+                            .with(269, 0)
+                            .with(270, "1.06000")
+                            .with(271, 1)
+                            .with(269, 1)
+                            .with(270, "1.06010")
+                            .with(271, 1);
+                        send(quote, next(), false).await;
+                        st.quotes_sent.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                "1" => send(OutMsg::new("0").with(112, m.get(112).unwrap_or("")), next(), false).await,
+                "5" => send(OutMsg::new("5"), next(), false).await,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Records every lease write with its time.
+struct Recording {
+    inner: Arc<dyn Coordinator>,
+    writes: Mutex<Vec<(LeaseState, Instant)>>,
+}
+
+#[async_trait]
+impl Coordinator for Recording {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+    fn timing(&self) -> LeaseTiming {
+        self.inner.timing()
+    }
+    async fn try_acquire(&self, lease: &str) -> Result<Option<Option<LeaseState>>, CoordError> {
+        self.inner.try_acquire(lease).await
+    }
+    async fn renew(&self, lease: &str, state: &LeaseState) -> Result<(), CoordError> {
+        self.inner.renew(lease, state).await?;
+        self.writes.lock().unwrap().push((state.clone(), Instant::now()));
+        Ok(())
+    }
+    async fn release(&self, lease: &str) -> Result<(), CoordError> {
+        self.inner.release(lease).await
+    }
+    async fn leader(&self, lease: &str) -> Result<Option<LeaderInfo>, CoordError> {
+        self.inner.leader(lease).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_start_takes_the_number_the_venue_expects_after_raising_the_ceiling() {
+    // The venue last saw 6999 from this CompID (another client, or numbers lost with the
+    // lease); we start cold at 1.
+    let (port, stats) = strict_acceptor(7000, 50_000).await;
+    let hub = Hub::new(64);
+    let coord = Arc::new(Recording { inner: LocalCoordinator::new("solo"), writes: Mutex::new(Vec::new()) });
+    let (driver, handle) =
+        SessionDriver::new(spec(port), Arc::new(KeepingVenue), hub.clone(), coord.clone(), opts()).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(driver.run(stop_rx));
+    wait_for("quotes", Duration::from_secs(5), || hub.published_total() >= 5).await;
+    assert_eq!(handle.status.borrow().state, "ready");
+
+    let logons = stats.logons.lock().unwrap().clone();
+    assert_eq!(logons.len(), 2, "one refusal, then one Logon at the expected number: {logons:?}");
+    assert_eq!((logons[0].0, logons[0].2), (1, false));
+    assert_eq!((logons[1].0, logons[1].2), (7000, true));
+    let second_logon_at = logons[1].1;
+    let covered =
+        coord.writes.lock().unwrap().iter().any(|(s, at)| s.next_out_ceiling > 7000 && *at <= second_logon_at);
+    assert!(covered, "the out-ceiling above 7000 is persisted before the Logon at 7000 goes out");
+    assert!(handle.status.borrow().next_out > 7000);
+
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+}
