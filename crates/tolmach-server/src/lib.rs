@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod forward;
 pub mod relay;
+pub mod telemetry;
 pub mod tls;
 pub mod view;
 pub mod ws;

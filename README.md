@@ -86,6 +86,27 @@ No polling and no batching timer: an update is pushed the moment it is decoded. 
 is serialised once and the same bytes go to every subscriber. A client that cannot keep up
 skips to the newest quote per instrument instead of slowing anyone else down.
 
+Any operation may carry the caller's W3C trace context as optional `"traceparent"` (and
+`"tracestate"`) fields; the gateway's span of that operation then continues the caller's trace.
+
+## Traces
+
+`tolmach serve` exports a span per client operation (`ws place`, `ws cancel`, `ws subscribe`,
+...; not `ping`) over OTLP when an endpoint is set, and a `forward place` span when a standby
+sends an order on to the leader (the leader's span joins the same trace). The standard
+variables apply:
+
+| variable | |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | collector base URL, HTTP/protobuf, e.g. `http://otel-collector:4318` (gRPC is not supported) |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | full traces URL, instead of the base |
+| `OTEL_SERVICE_NAME` | default `tolmach` |
+| `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_SAMPLER` | as in other SDKs |
+| `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none` | export off |
+
+Without an endpoint nothing is exported. Quotes themselves are not traced: they are counted in
+`/metrics`. Build without the default `otlp` feature to leave the OpenTelemetry crates out.
+
 ## Tokens and entitlements
 
 ```toml
