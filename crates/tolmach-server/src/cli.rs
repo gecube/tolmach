@@ -6,7 +6,7 @@
 //! tolmach watch  ws://host:8080/ws   print quotes and measure end-to-end latency
 //! ```
 
-use crate::{auth, config, forward, relay, ws};
+use crate::{auth, config, forward, relay, telemetry, ws};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -163,25 +163,30 @@ pub fn main(extend: impl FnOnce(&mut Registry)) -> Result<()> {
     let mut reg = default_registry();
     extend(&mut reg);
     let cli = Cli::parse();
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cli, reg))
+    // Logging starts before the runtime and the exporter stops after it, so the last spans of
+    // a shutdown are flushed. Only `serve` exports spans.
+    let telemetry = match &cli.cmd {
+        Cmd::Serve { log_json, .. } => Some(telemetry::init(*log_json, true)),
+        Cmd::Check { .. } => Some(telemetry::init(false, false)),
+        Cmd::View { log_json, .. } => Some(telemetry::init(*log_json, false)),
+        _ => None,
+    };
+    let res = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cli, reg));
+    if let Some(t) = telemetry {
+        t.shutdown();
+    }
+    res
 }
 
 async fn run(cli: Cli, reg: Registry) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match cli.cmd {
-        Cmd::Serve { config, log_json } => {
-            init_tracing(log_json);
-            serve(Config::load(&config)?, &reg).await
-        }
-        Cmd::Check { config } => {
-            init_tracing(false);
-            check(Config::load(&config)?, &reg)
-        }
+        Cmd::Serve { config, .. } => serve(Config::load(&config)?, &reg).await,
+        Cmd::Check { config } => check(Config::load(&config)?, &reg),
         Cmd::Watch { url, token_file, ca_file, keys, seconds, quiet } => {
             watch_cmd(url, token_file, ca_file, keys, seconds, quiet).await
         }
-        Cmd::View { url, token_file, ca_file, keys, listen, log_json } => {
-            init_tracing(log_json);
+        Cmd::View { url, token_file, ca_file, keys, listen, .. } => {
             view_cmd(url, token_file, ca_file, keys, listen).await
         }
         Cmd::Token { cmd: TokenCmd::New } => {
@@ -193,12 +198,6 @@ async fn run(cli: Cli, reg: Registry) -> Result<()> {
         }
         Cmd::Order { url, token_file, ca_file, cmd, wait } => order_cmd(url, token_file, ca_file, cmd, wait).await,
     }
-}
-
-fn init_tracing(json: bool) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let b = tracing_subscriber::fmt().with_env_filter(filter);
-    if json { b.json().init() } else { b.init() }
 }
 
 fn check(cfg: Config, reg: &Registry) -> Result<()> {

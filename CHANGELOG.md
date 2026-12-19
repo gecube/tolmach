@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.5 — 2026-12-19
+
+- **Traces over OTLP.** `tolmach serve` exports a span per client operation (`ws place`,
+  `ws cancel`, `ws subscribe`, ...) and per order a standby forwards to the leader, over OTLP
+  HTTP/protobuf, when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) is set. The
+  standard `OTEL_*` variables apply; nothing is exported without an endpoint. Operations may
+  carry the caller's W3C `traceparent`/`tracestate`, and a forwarded order carries it on to the
+  leader. Feature `otlp`, on by default. New: `tolmach_server::telemetry`.
+
 ## 0.2.4 — 2026-12-18
 
 - **A Logon refused for a MsgSeqNum too low heals itself.** When the venue's Logout (or

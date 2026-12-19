@@ -35,9 +35,11 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tolmach_engine::{Hub, OrderRouter, Placed, SessionStatus};
 use tolmach_model::order::{NewOrder, OrdType, Side, TimeInForce};
 use tolmach_model::{InstrumentKey, Symbol, VenueId};
+use tracing::Instrument;
 use tracing::info;
 
 use crate::auth::{AuthMode, Authenticator, Principal, SUBPROTOCOL};
+use crate::telemetry;
 
 #[derive(Default)]
 pub struct Metrics {
@@ -201,6 +203,44 @@ struct Op {
     // replica-to-replica forwarding (internal tokens only)
     on_behalf_of: Option<String>,
     req_id: Option<u64>,
+    // the caller's W3C trace context, optional
+    traceparent: Option<String>,
+    tracestate: Option<String>,
+}
+
+/// The operations a client may send; anything else is named `unknown` in a span.
+const OPS: &[&str] = &["subscribe", "unsubscribe", "list", "place", "cancel", "orders", "order_feed"];
+
+/// The span of one client operation, a child of the caller's trace when the operation names
+/// one. `ping` gets none: it carries no work and arrives every few seconds.
+fn op_span(p: &Principal, op: &Op) -> tracing::Span {
+    if op.op == "ping" {
+        return tracing::Span::none();
+    }
+    let name = OPS.iter().find(|k| **k == op.op).copied().unwrap_or("unknown");
+    let span = tracing::info_span!(
+        "ws op",
+        otel.name = %format_args!("ws {name}"),
+        otel.kind = "server",
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+        op = name,
+        principal = %p.name,
+        on_behalf_of = op.on_behalf_of.as_deref(),
+        venue = op.venue.as_deref(),
+        symbol = op.symbol.as_deref(),
+        client_id = op.client_id.as_deref(),
+        keys = op.keys.len(),
+    );
+    telemetry::set_remote_parent(&span, op.traceparent.as_deref(), op.tracestate.as_deref());
+    span
+}
+
+/// Marks the current operation's span as failed.
+fn failed(e: &str) {
+    let span = tracing::Span::current();
+    span.record("otel.status_code", "error");
+    span.record("otel.status_description", e);
 }
 
 fn parse_key(k: &str) -> Option<InstrumentKey> {
@@ -257,6 +297,7 @@ async fn handle_op(
     let owner = match (&op.on_behalf_of, p.internal) {
         (Some(o), true) => o.clone(),
         (Some(_), false) => {
+            failed("on_behalf_of needs an internal token");
             out.push(json(serde_json::json!({"type":"error","op":op.op,"req_id":op.req_id,"error":"on_behalf_of needs an internal token"})));
             return out;
         }
@@ -312,6 +353,7 @@ async fn handle_op(
         }))),
         "place" => {
             let err = |client_id: &Option<String>, e: String| {
+                failed(&e);
                 json(serde_json::json!({"type":"error","op":"place","req_id":req_id,"client_id":client_id,"error":e}))
             };
             match new_order(&op) {
@@ -333,6 +375,7 @@ async fn handle_op(
         }
         "cancel" => {
             let Some(client_id) = op.client_id.clone() else {
+                failed("missing client_id");
                 out.push(json(
                     serde_json::json!({"type":"error","op":"cancel","req_id":req_id,"error":"missing client_id"}),
                 ));
@@ -342,9 +385,12 @@ async fn handle_op(
                 Ok(id) => out.push(json(
                     serde_json::json!({"type":"ack","op":"cancel","req_id":req_id,"client_id":client_id,"cl_ord_id":id}),
                 )),
-                Err(e) => out.push(json(
-                    serde_json::json!({"type":"error","op":"cancel","req_id":req_id,"client_id":client_id,"error":e.to_string()}),
-                )),
+                Err(e) => {
+                    failed(&e.to_string());
+                    out.push(json(
+                        serde_json::json!({"type":"error","op":"cancel","req_id":req_id,"client_id":client_id,"error":e.to_string()}),
+                    ))
+                }
             }
         }
         "orders" => out.push(json(serde_json::json!({"type":"orders","orders":st.orders.orders_of(&owner).await}))),
@@ -353,7 +399,10 @@ async fn handle_op(
             feeds.insert(op.venue.clone().unwrap_or_else(|| "*".into()));
             out.push(json(serde_json::json!({"type":"ack","op":"order_feed","req_id":req_id})));
         }
-        other => out.push(json(serde_json::json!({"type":"error","error":format!("unknown op {other}")}))),
+        other => {
+            failed("unknown op");
+            out.push(json(serde_json::json!({"type":"error","error":format!("unknown op {other}")})))
+        }
     }
     out
 }
@@ -380,7 +429,10 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
                     continue;
                 };
                 let replies = match serde_json::from_str::<Op>(t.as_str()) {
-                    Ok(op) => handle_op(&st, &p, op, &mut streams, &mut feeds).await,
+                    Ok(op) => {
+                        let span = op_span(&p, &op);
+                        handle_op(&st, &p, op, &mut streams, &mut feeds).instrument(span).await
+                    }
                     Err(e) => vec![json(serde_json::json!({"type":"error","error":e.to_string()}))],
                 };
                 for r in replies {

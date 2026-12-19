@@ -54,11 +54,17 @@ hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "service"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 tower-service = "0.3.3"
 webpki-roots = "1.0.12"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"], optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 
 [features]
-default = ["kubernetes", "postgres"]
+default = ["kubernetes", "postgres", "otlp"]
 kubernetes = ["dep:tolmach-coord-k8s"]
 postgres = ["dep:tolmach-store-pg"]
+# Export spans over OTLP (HTTP/protobuf) when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 [dev-dependencies]
 rcgen = "0.14.12"

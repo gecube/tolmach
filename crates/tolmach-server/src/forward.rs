@@ -19,7 +19,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tolmach_engine::{OrderError, OrderForwarder, OrderRouter, Placed, ReplicaRole, SessionStatus};
 use tolmach_model::order::{NewOrder, OrderStatus};
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
+
+use crate::telemetry;
 
 pub struct WsForwarder {
     venue: String,
@@ -127,7 +129,25 @@ impl WsForwarder {
         }
     }
 
-    async fn call(&self, mut op: serde_json::Value) -> Result<serde_json::Value, OrderError> {
+    /// Sends `op` to the leader and waits for its answer, in a span the leader's own span of the
+    /// operation continues (the trace context travels in the op).
+    async fn call(&self, op: serde_json::Value) -> Result<serde_json::Value, OrderError> {
+        let span = tracing::info_span!(
+            "forward",
+            otel.name = %format_args!("forward {}", op["op"].as_str().unwrap_or("op")),
+            otel.kind = "client",
+            venue = %self.venue,
+        );
+        self.call_leader(op).instrument(span).await
+    }
+
+    async fn call_leader(&self, mut op: serde_json::Value) -> Result<serde_json::Value, OrderError> {
+        if let Some((traceparent, tracestate)) = telemetry::current_context() {
+            op["traceparent"] = traceparent.into();
+            if let Some(ts) = tracestate {
+                op["tracestate"] = ts.into();
+            }
+        }
         let tx = self.conn.lock().unwrap().clone().ok_or_else(|| OrderError::NotLeader {
             venue: self.venue.clone(),
             detail: "this replica is a standby and has no connection to the leader".into(),
