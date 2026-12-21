@@ -1,6 +1,6 @@
 //! Orders and execution reports, venue-neutral.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +110,12 @@ pub struct Execution {
     pub avg_px: Option<Decimal>,
     pub text: Option<String>,
     pub transact_time: Option<DateTime<Utc>>,
+    /// SettlDate (64): the value date of a fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settl_date: Option<NaiveDate>,
+    /// TradeDate (75).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_date: Option<NaiveDate>,
 }
 
 /// The venue refused to cancel (35=9).
@@ -119,6 +125,13 @@ pub struct CancelReject {
     pub cl_ord_id: String,
     pub orig_cl_ord_id: Option<String>,
     pub text: Option<String>,
+    /// CxlRejReason (102) as the venue sent it: 0 too late, 1 unknown order, ...
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The venue says it does not know the order: it may already be gone. The engine flags
+    /// the order in doubt instead of trusting its own last state.
+    #[serde(default)]
+    pub order_unknown: bool,
 }
 
 /// What an order-entry adapter produces from one FIX message.
@@ -129,6 +142,13 @@ pub enum OrderEvent {
     /// A business reject (35=j) or venue-specific refusal tied to a request.
     Rejected {
         cl_ord_id: Option<String>,
+        text: String,
+    },
+    /// The venue's answer leaves the order's state unknown (it says it does not know the
+    /// order, or refused to say). The order keeps its last state and is flagged for a person;
+    /// nothing is assumed, so a later fill still applies.
+    InDoubt {
+        cl_ord_id: String,
         text: String,
     },
 }

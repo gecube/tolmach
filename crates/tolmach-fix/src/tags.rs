@@ -86,6 +86,8 @@ pub const ORD_REJ_REASON: Tag = 103;
 pub const CXL_REJ_REASON: Tag = 102;
 pub const CXL_REJ_RESPONSE_TO: Tag = 434;
 pub const ACCOUNT: Tag = 1;
+pub const SETTL_DATE: Tag = 64;
+pub const TRADE_DATE: Tag = 75;
 pub const HANDL_INST: Tag = 21;
 
 /// Length/data pairs: the data field may contain SOH, so it is read by length.

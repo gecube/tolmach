@@ -90,6 +90,9 @@ pub struct OrdersConfig {
     /// CA that signed the server certificate (CloudNativePG: the `<cluster>-ca` secret);
     /// without it the public web roots are trusted. Implies `postgres_tls`.
     pub postgres_ca_file: Option<String>,
+    /// Seconds a venue has to answer an order or a cancel before it is flagged in doubt
+    /// (default 10).
+    pub ack_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]

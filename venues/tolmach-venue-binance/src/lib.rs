@@ -219,6 +219,8 @@ pub fn order_json_to_execution(
         },
         text: Some("reconciled via REST".into()),
         transact_time: v["updateTime"].as_i64().and_then(chrono::DateTime::from_timestamp_millis),
+        settl_date: None,
+        trade_date: None,
     })
 }
 
@@ -476,12 +478,7 @@ impl OrderAdapter for BinanceOrders {
                 }
                 Some(OrderEvent::Execution(e))
             }
-            "9" => Some(OrderEvent::CancelReject(tolmach_model::order::CancelReject {
-                venue: self.venue.clone(),
-                cl_ord_id: msg.get(tags::CL_ORD_ID)?.to_string(),
-                orig_cl_ord_id: msg.get(tags::ORIG_CL_ORD_ID).map(str::to_string),
-                text: msg.get(tags::TEXT).map(str::to_string),
-            })),
+            "9" => util::cancel_reject(&self.venue, msg).map(OrderEvent::CancelReject),
             _ => None,
         }
     }

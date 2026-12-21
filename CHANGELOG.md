@@ -20,8 +20,30 @@
   `unknown_execution` updates under the empty owner, and to nobody else.
 - **Token names must be unique** (the name is the order owner). A config with two tokens of one
   name, or an empty name, is now refused.
-- API: `OrderStore::list_all`, `OrderRouter::all_orders` and `unknown_executions`;
-  `tolmach_server::auth::LiveAuth`; `ws::AppState::auth` is an `Arc<LiveAuth>`.
+- **Orders in doubt instead of stuck or wrongly final.**
+  - An order the venue has not answered within `orders.ack_timeout_seconds` (default 10) is
+    flagged: its owner gets an `in_doubt` update, `tolmach_orders_in_doubt_total` counts it,
+    and the gateway asks the venue for its status.
+  - The same happens to an unanswered cancel, and to a cancel refused because the venue does
+    not know the order (CxlRejReason 1, now carried as `reason` and `order_unknown`).
+  - A plugin can report the same with the new `OrderEvent::InDoubt`, for a venue's "order
+    unknown" answer to a status request.
+  - The order's state is never guessed, so a late fill still applies.
+- **A final report ends the order even if it reports less filled.** Some venues send CumQty=0
+  on the cancel or expiry that follows a partial fill. The order used to stay PartiallyFilled
+  forever. The filled quantity still never goes down.
+- **ClOrdIDs a venue accepts.** New `Venue::cl_ord_id_format` (`ClOrdIdFormat { max_len,
+  uppercase }`, default 16 lower-case characters, as before). Down to 11 characters: 2 naming
+  the replica and 9 of strictly increasing time, unique within a burst and good until 2038.
+- **Execution reports:**
+  - an ack's LastQty=0 and LastPx=0 read as no fill (`None`);
+  - SettlDate (64) and TradeDate (75) are read into `Execution::settl_date` and `trade_date`,
+    and shown in updates;
+  - an OrdStatus the model has no state for is logged instead of dropped silently;
+  - new `util::cancel_reject`, used by the Binance and LMAX plugins.
+- API: `OrderStore::list_all`, `OrderRouter::all_orders`, `unknown_executions`, `in_doubt`,
+  `set_ack_timeout` and `set_cl_ord_id_format`; `tolmach_server::auth::LiveAuth`;
+  `ws::AppState::auth` is an `Arc<LiveAuth>`. `Execution` and `CancelReject` gained fields.
 
 ## 0.2.5 — 2026-12-19
 
