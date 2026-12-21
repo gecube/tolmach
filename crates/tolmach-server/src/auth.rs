@@ -380,7 +380,16 @@ impl LiveAuth {
                 _ = stop.changed() => return,
             }
             let fp = fingerprint(&cfg);
-            if fp == *self.applied.lock().unwrap() || Some(fp) == refused {
+            if fp == *self.applied.lock().unwrap() {
+                // A refused edit undone to exactly the tokens in force: nothing to apply, but
+                // the files agree with what is in force again.
+                if refused.take().is_some() {
+                    self.in_sync.store(true, Ordering::Relaxed);
+                    info!(generation = self.generation(), "token files are back to the tokens in force");
+                }
+                continue;
+            }
+            if Some(fp) == refused {
                 continue;
             }
             match Authenticator::from_config(&cfg) {
@@ -534,7 +543,20 @@ mod tests {
         assert!(!live.in_sync.load(Ordering::Relaxed));
         assert!(live.get().lookup(&sha256(&t2)).is_some(), "old tokens still in force");
 
-        // Fixed again: applied, back in sync.
+        // Undone to exactly the tokens in force (a revert): nothing to apply, back in sync.
+        write(format!(
+            "[[token]]\nname = \"dev\"\nsha256 = \"{h1}\"\nallow = [\"*\"]\nsee_orders = [\"uat\"]\n\
+             [[token]]\nname = \"uat\"\nsha256 = \"{h2}\"\n"
+        ));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(live.in_sync.load(Ordering::Relaxed), "a revert brings it back in sync");
+        assert_eq!(live.generation(), 1, "and applies nothing");
+
+        // Broken again, then fixed with a change: applied, back in sync.
+        write("[[token]]\nname = \"dev\"\nsha256 = \"not-hex\"\n".into());
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!live.in_sync.load(Ordering::Relaxed));
+        assert_eq!(live.reload_failures.load(Ordering::Relaxed), 2);
         write(format!("[[token]]\nname = \"dev\"\nsha256 = \"{h1}\"\n"));
         tokio::time::timeout(Duration::from_secs(5), gen_rx.changed()).await.unwrap().unwrap();
         assert!(live.in_sync.load(Ordering::Relaxed));

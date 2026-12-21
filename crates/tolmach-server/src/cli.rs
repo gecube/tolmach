@@ -201,6 +201,12 @@ async fn run(cli: Cli, reg: Registry) -> Result<()> {
 }
 
 fn check(cfg: Config, reg: &Registry) -> Result<()> {
+    // Tokens as serve would load them, tokens_file included: unique names, readable files.
+    let tokens = auth::Authenticator::from_config(&cfg.auth).context("auth")?;
+    match &cfg.auth.tokens_file {
+        Some(f) => println!("auth: {:?}, {} tokens (with {f})", cfg.auth.mode, tokens.len()),
+        None => println!("auth: {:?}, {} tokens", cfg.auth.mode, tokens.len()),
+    }
     for s in &cfg.sessions {
         if !s.enabled {
             println!("{}: disabled", s.name);

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A reverted token edit is back in sync.** When a refused `tokens_file` edit was undone to
+  exactly the tokens in force (a `git revert`, say), `tolmach_auth_in_sync` and `/v1/status`
+  stayed at "out of sync" until the next real change. They now return to in sync.
+- **`tolmach check` validates tokens**, `tokens_file` included, as `serve` would load them: a
+  duplicate or empty name, a bad hash or an unreadable token file now fails the check instead
+  of the start.
+
 ## 0.3.0 — 2026-12-21
 
 - **Whose orders a token sees, set per token.** A token still places, cancels and lists only
