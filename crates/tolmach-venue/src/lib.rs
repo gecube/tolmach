@@ -116,6 +116,27 @@ pub struct Capabilities {
     pub resend: bool,
 }
 
+/// How the gateway must shape the ClOrdIDs it issues for a venue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClOrdIdFormat {
+    /// The longest id the venue accepts, from [`ClOrdIdFormat::MIN_LEN`] to 16.
+    pub max_len: usize,
+    /// Upper-case letters only.
+    pub uppercase: bool,
+}
+
+impl ClOrdIdFormat {
+    /// The shortest supported: 2 characters naming the replica and 9 of time, which last
+    /// until 2038.
+    pub const MIN_LEN: usize = 11;
+}
+
+impl Default for ClOrdIdFormat {
+    fn default() -> Self {
+        Self { max_len: 16, uppercase: false }
+    }
+}
+
 pub struct SessionParts {
     pub config: SessionConfig,
     pub hooks: Arc<dyn SessionHooks>,
@@ -186,6 +207,10 @@ pub trait Venue: Send + Sync {
     }
     fn orders(&self, _s: &SessionSettings) -> Result<Box<dyn OrderAdapter>, VenueError> {
         Err(VenueError::Unsupported("order entry"))
+    }
+    /// The ClOrdIDs this venue accepts. Default: 16 characters of `[0-9a-z]`.
+    fn cl_ord_id_format(&self) -> ClOrdIdFormat {
+        ClOrdIdFormat::default()
     }
     /// An out-of-band status source for reconciliation, if the venue has one and it is
     /// configured.

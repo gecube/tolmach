@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use tolmach_fix::{Message, tags};
 use tolmach_model::book::{Book, BookSide, LevelUpdate};
 use tolmach_model::md::{Level, MdEvent, Quote};
-use tolmach_model::order::{Execution, OrderStatus, Side};
+use tolmach_model::order::{CancelReject, Execution, OrderStatus, Side};
 use tolmach_model::{InstrumentKey, Symbol, VenueId};
 
 use crate::decimal;
@@ -199,8 +199,20 @@ pub fn md_reject(msg: &Message, ids: &ReqIds) -> MdEvent {
 }
 
 /// Standard ExecutionReport (35=8) fields; venues add their own on top.
+/// A LocalMktDate (YYYYMMDD).
+fn local_date(v: Option<&str>) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(v?, "%Y%m%d").ok()
+}
+
+/// An ExecutionReport (35=8), normalised. `None` when it lacks ClOrdID or OrdStatus, or the
+/// OrdStatus is one the model has no state for (logged, so a dropped report is visible).
 pub fn execution(venue: &VenueId, msg: &Message, symbol: Option<Symbol>) -> Option<Execution> {
-    let status = OrderStatus::from_fix(msg.get(tags::ORD_STATUS)?)?;
+    let raw = msg.get(tags::ORD_STATUS)?;
+    let Some(status) = OrderStatus::from_fix(raw) else {
+        tracing::warn!(%venue, ord_status = raw, exec_type = msg.get(tags::EXEC_TYPE), cl_ord_id = msg.get(tags::CL_ORD_ID),
+            "execution report with an OrdStatus the gateway does not map: dropped");
+        return None;
+    };
     Some(Execution {
         venue: venue.clone(),
         cl_ord_id: msg.get(tags::CL_ORD_ID)?.to_string(),
@@ -214,14 +226,30 @@ pub fn execution(venue: &VenueId, msg: &Message, symbol: Option<Symbol>) -> Opti
             Some("2") => Some(Side::Sell),
             _ => None,
         },
-        last_qty: decimal(msg.get(tags::LAST_QTY)),
-        last_px: decimal(msg.get(tags::LAST_PX)),
+        // An ack carries LastQty=0 and LastPx=0: no fill, so no quantity and no price.
+        last_qty: decimal(msg.get(tags::LAST_QTY)).filter(|q| !q.is_zero()),
+        last_px: decimal(msg.get(tags::LAST_PX)).filter(|p| !p.is_zero()),
         cum_qty: decimal(msg.get(tags::CUM_QTY)),
         leaves_qty: decimal(msg.get(tags::LEAVES_QTY)),
         // Venues send AvgPx=0 before any fill; that is "no price", not zero.
         avg_px: decimal(msg.get(tags::AVG_PX)).filter(|p| !p.is_zero()),
         text: msg.get(tags::TEXT).map(str::to_string),
         transact_time: msg.get(tags::TRANSACT_TIME).and_then(tolmach_fix::parse_utc_timestamp),
+        settl_date: local_date(msg.get(tags::SETTL_DATE)),
+        trade_date: local_date(msg.get(tags::TRADE_DATE)),
+    })
+}
+
+/// An OrderCancelReject (35=9). CxlRejReason 1 ("unknown order") marks the order unknown.
+pub fn cancel_reject(venue: &VenueId, msg: &Message) -> Option<CancelReject> {
+    let reason = msg.get(tags::CXL_REJ_REASON).map(str::to_string);
+    Some(CancelReject {
+        venue: venue.clone(),
+        cl_ord_id: msg.get(tags::CL_ORD_ID)?.to_string(),
+        orig_cl_ord_id: msg.get(tags::ORIG_CL_ORD_ID).map(str::to_string),
+        text: msg.get(tags::TEXT).map(str::to_string),
+        order_unknown: reason.as_deref() == Some("1"),
+        reason,
     })
 }
 
@@ -229,5 +257,42 @@ pub fn fix_side(s: Side) -> &'static str {
     match s {
         Side::Buy => "1",
         Side::Sell => "2",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tolmach_fix::message_from_pipes;
+
+    #[test]
+    fn an_ack_has_no_fill_and_a_fill_keeps_its_dates() {
+        let v = VenueId::new("x");
+        let ack = message_from_pipes(
+            "8=FIX.4.4|9=0|35=8|34=2|49=V|56=C|52=20261221-11:42:56.906|6=0|11=A1|14=0|17=E1|31=0|32=0|37=O1|39=0|150=0|151=1000|10=000|",
+        );
+        let x = execution(&v, &ack, None).unwrap();
+        assert_eq!((x.status, x.last_qty, x.last_px, x.avg_px), (OrderStatus::New, None, None, None));
+        let fill = message_from_pipes(
+            "8=FIX.4.4|9=0|35=8|34=3|49=V|56=C|52=20261221-11:42:56.969|6=3.3|11=A1|14=1000|17=E2|31=3.3|32=1000|37=O1|39=2|64=20261223|75=20261221|150=F|151=0|10=000|",
+        );
+        let x = execution(&v, &fill, None).unwrap();
+        assert_eq!(x.last_qty, Some(rust_decimal::Decimal::new(1000, 0)));
+        assert_eq!(x.settl_date, NaiveDate::from_ymd_opt(2026, 12, 23));
+        assert_eq!(x.trade_date, NaiveDate::from_ymd_opt(2026, 12, 21));
+        let odd = message_from_pipes("8=FIX.4.4|9=0|35=8|34=4|49=V|56=C|11=A1|39=U|150=I|10=000|");
+        assert!(execution(&v, &odd, None).is_none(), "an unmapped OrdStatus is dropped (and logged)");
+    }
+
+    #[test]
+    fn a_cancel_reject_for_an_unknown_order_says_so() {
+        let v = VenueId::new("x");
+        let m = message_from_pipes(
+            "8=FIX.4.4|9=0|35=9|34=5|49=V|56=C|11=K1|41=A1|39=8|102=1|434=1|58=Unknown order|10=000|",
+        );
+        let c = cancel_reject(&v, &m).unwrap();
+        assert_eq!((c.cl_ord_id.as_str(), c.reason.as_deref(), c.order_unknown), ("K1", Some("1"), true));
+        let m = message_from_pipes("8=FIX.4.4|9=0|35=9|34=6|49=V|56=C|11=K2|41=A1|39=2|102=0|434=1|10=000|");
+        assert!(!cancel_reject(&v, &m).unwrap().order_unknown, "too late is not unknown");
     }
 }

@@ -192,6 +192,11 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ = writeln!(
         s,
+        "# TYPE tolmach_orders_in_doubt_total counter\ntolmach_orders_in_doubt_total {}",
+        st.orders.in_doubt()
+    );
+    let _ = writeln!(
+        s,
         "# TYPE tolmach_session_ready gauge\n# TYPE tolmach_session_leader gauge\n# TYPE tolmach_session_quotes_total counter"
     );
     let _ = writeln!(s, "# TYPE tolmach_wire_latency_seconds histogram");

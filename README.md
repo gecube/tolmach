@@ -191,6 +191,13 @@ tolmach order --token-file desk.token cancel --client-id c1
 tolmach order --token-file desk.token list
 ```
 
+An order the venue does not answer within `orders.ack_timeout_seconds` (default 10), an
+unanswered cancel, or an order the venue says it does not know, is **in doubt**: its owner gets
+`{"type":"in_doubt","client_id":…,"cl_ord_id":…,"status":…,"text":…}`, the gateway asks the
+venue for the order's status, and `tolmach_orders_in_doubt_total` counts it. The state is left
+as it was rather than guessed, so a fill that arrives late still applies. A person or the
+client decides what an order in doubt means.
+
 With two replicas, a client may send orders to either one: the replica that leads the venue's
 order session places them, the other forwards them there and relays the executions back. With
 `orders.store = "postgres"` orders survive a failover, and the new leader reconciles: it asks

@@ -322,6 +322,9 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
         }
     };
     let router = tolmach_engine::OrderRouter::new(store, &cfg.identity());
+    if let Some(s) = cfg.orders.ack_timeout_seconds {
+        router.set_ack_timeout(std::time::Duration::from_secs(s));
+    }
     // Replicas talk TLS to each other when the server does, verifying the service name.
     let peer_tls = match &cfg.server.tls {
         Some(t) => {
@@ -376,6 +379,9 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
             let reconciler =
                 reg.get(&s.venue).and_then(|v| v.reconciler(&s.to_spec(&cfg.identity()).ok()?.settings).ok().flatten());
             router.attach(&s.venue, tx, handle.order_events.subscribe(), handle.status.clone(), reconciler);
+            if let Some(v) = reg.get(&s.venue) {
+                router.set_cl_ord_id_format(&s.venue, v.cl_ord_id_format());
+            }
             if cfg.coordination.mode == CoordinationMode::Kubernetes {
                 let f = forward::WsForwarder::start(
                     &s.venue,

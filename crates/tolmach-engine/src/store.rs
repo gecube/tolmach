@@ -47,17 +47,20 @@ impl OrderRecord {
     }
 
     /// Applies an execution report. Returns false (and changes nothing) for reports that
-    /// would move a final order to another state or move filled quantity backwards: late or
-    /// duplicated reports, which venues do send around reconnects.
+    /// would move a final order to another state, or that report less filled than we know
+    /// while the order is still live: late or duplicated reports, which venues do send around
+    /// reconnects. A report that ends the order (cancelled, expired, ...) applies even if it
+    /// reports less filled (some venues send CumQty=0 on the final report); the filled
+    /// quantity never goes down.
     pub fn apply(&mut self, e: &Execution) -> bool {
         if self.status.is_terminal() && e.status != self.status {
             return false;
         }
         if let Some(c) = e.cum_qty {
-            if c < self.cum_qty {
+            if c < self.cum_qty && !e.status.is_terminal() {
                 return false;
             }
-            self.cum_qty = c;
+            self.cum_qty = self.cum_qty.max(c);
         }
         self.status = e.status;
         if e.order_id.as_deref().is_some_and(|o| !o.is_empty() && o != "0") {
@@ -245,6 +248,8 @@ pub mod conformance {
             avg_px: (cum > 0).then(|| Decimal::new(300005, 1)),
             text: None,
             transact_time: None,
+            settl_date: None,
+            trade_date: None,
         }
     }
 
@@ -285,6 +290,15 @@ pub mod conformance {
         assert_eq!(after.status, OrderStatus::Canceled);
         let after = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap();
         assert_eq!(after.status, OrderStatus::Canceled, "final stays final");
+        // A final report with CumQty 0 after a partial fill still ends the order, and the
+        // filled quantity stays.
+        assert_eq!(
+            s.insert(&OrderRecord::new(&id("late"), "c9", order(&id("P"), &venue))).await.unwrap(),
+            Inserted::New
+        );
+        s.apply(&exec(&id("P"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap();
+        let after = s.apply(&exec(&id("P"), None, OrderStatus::Expired, 0)).await.unwrap().unwrap();
+        assert_eq!((after.status, after.cum_qty), (OrderStatus::Expired, Decimal::new(4, 4)));
         assert_eq!(s.open(&venue).await.unwrap().len(), 1);
 
         let rej = s.mark(&id("C"), OrderStatus::Rejected, Some("OUTSIDE_ALLOWED_PRICE_RANGE")).await.unwrap().unwrap();
@@ -293,8 +307,8 @@ pub mod conformance {
         assert_eq!(s.list(&owner).await.unwrap().len(), 1);
         let all: Vec<_> =
             s.list_all().await.unwrap().into_iter().filter(|r| r.owner.starts_with(prefix)).map(|r| r.owner).collect();
-        assert_eq!(all.len(), 2, "both owners' orders: {all:?}");
-        assert!(all.contains(&owner) && all.contains(&id("other")));
+        assert_eq!(all.len(), 3, "every owner's orders: {all:?}");
+        assert!(all.contains(&owner) && all.contains(&id("other")) && all.contains(&id("late")));
         assert_eq!(s.by_client(&owner, "c1").await.unwrap().unwrap().order.cl_ord_id, id("A"));
         assert!(s.open(&venue).await.unwrap().is_empty());
     }

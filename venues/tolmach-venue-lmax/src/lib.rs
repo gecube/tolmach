@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use tolmach_fix::{Message, OutMsg, tags};
 use tolmach_model::book::Book;
 use tolmach_model::md::MdEvent;
-use tolmach_model::order::{CancelOrder, CancelReject, NewOrder, OrdType, OrderEvent, TimeInForce};
+use tolmach_model::order::{CancelOrder, NewOrder, OrdType, OrderEvent, TimeInForce};
 use tolmach_model::{Symbol, VenueId};
 use tolmach_session::{GapPolicy, LogonContext, Precision, Schedule, SessionConfig, SessionHooks};
 use tolmach_venue::util::{self, ReqIds};
@@ -294,12 +294,7 @@ impl OrderAdapter for LmaxOrders {
         let symbol = msg.get(tags::SECURITY_ID).and_then(|id| self.by_id.get(id).cloned());
         match msg.msg_type() {
             "8" => util::execution(&self.venue, msg, symbol).map(OrderEvent::Execution),
-            "9" => Some(OrderEvent::CancelReject(CancelReject {
-                venue: self.venue.clone(),
-                cl_ord_id: msg.get(tags::CL_ORD_ID)?.to_string(),
-                orig_cl_ord_id: msg.get(tags::ORIG_CL_ORD_ID).map(str::to_string),
-                text: msg.get(tags::TEXT).map(str::to_string),
-            })),
+            "9" => util::cancel_reject(&self.venue, msg).map(OrderEvent::CancelReject),
             _ => None,
         }
     }

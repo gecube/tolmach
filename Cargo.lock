@@ -3261,6 +3261,7 @@ dependencies = [
  "tolmach-fix",
  "tolmach-model",
  "tolmach-session",
+ "tracing",
 ]
 
 [[package]]

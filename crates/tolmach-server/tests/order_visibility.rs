@@ -51,6 +51,8 @@ fn exec(id: &str, status: OrderStatus) -> Execution {
         avg_px: None,
         text: None,
         transact_time: None,
+        settl_date: None,
+        trade_date: None,
     }
 }
 
