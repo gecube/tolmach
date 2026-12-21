@@ -192,7 +192,19 @@ pub type Ws = WebSocketStream<Box<dyn Stream>>;
 /// Opens a WebSocket to `url` (`ws://` or `wss://`). With TLS, the certificate is verified
 /// against `tls.name` when set (replicas), else against the URL's host. `token` goes in
 /// `Authorization: Bearer`.
+/// Dial a WebSocket: TCP, TLS and the upgrade together within [`CONNECT_TIMEOUT`], so a peer
+/// that accepts the connection and then answers nothing cannot hold the caller forever.
 pub async fn connect(url: &str, token: Option<&str>, tls: Option<&ClientTls>) -> Result<Ws> {
+    connect_within(CONNECT_TIMEOUT, url, token, tls).await
+}
+
+async fn connect_within(limit: Duration, url: &str, token: Option<&str>, tls: Option<&ClientTls>) -> Result<Ws> {
+    tokio::time::timeout(limit, dial(url, token, tls)).await.context("connect timeout")?
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn dial(url: &str, token: Option<&str>, tls: Option<&ClientTls>) -> Result<Ws> {
     let mut req = url.into_client_request()?;
     if let Some(t) = token {
         req.headers_mut().insert("authorization", format!("Bearer {t}").parse()?);
@@ -201,9 +213,7 @@ pub async fn connect(url: &str, token: Option<&str>, tls: Option<&ClientTls>) ->
     let host = uri.host().context("URL without a host")?.trim_matches(['[', ']']).to_string();
     let secure = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host.as_str(), port)))
-        .await
-        .context("connect timeout")??;
+    let tcp = TcpStream::connect((host.as_str(), port)).await?;
     tcp.set_nodelay(true)?;
     let stream: Box<dyn Stream> = if secure {
         let default;
@@ -292,5 +302,23 @@ mod tests {
         assert!(connect(&format!("wss://{addr}/ws"), None, Some(&web)).await.is_err());
         // And plain WebSocket to a TLS port fails.
         assert!(connect(&format!("ws://{addr}/ws"), None, None).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_peer_that_accepts_and_never_answers_times_out() {
+        // TCP succeeds from the listen backlog; the upgrade is never answered.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", silent.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let err =
+            connect_within(Duration::from_millis(300), &url, None, None).await.err().expect("no answer, no socket");
+        assert!(format!("{err:#}").contains("connect timeout"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(silent);
     }
 }

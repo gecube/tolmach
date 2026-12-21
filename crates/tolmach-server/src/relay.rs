@@ -53,6 +53,20 @@ impl QuoteWire {
     }
 }
 
+/// Resolves once this replica should stop relaying from `target`: it became the leader, the
+/// lease names another leader, or the status channel closed.
+pub(crate) async fn leader_moved(status: &mut watch::Receiver<SessionStatus>, target: &str) {
+    loop {
+        if status.changed().await.is_err() {
+            return;
+        }
+        let s = status.borrow();
+        if s.role == ReplicaRole::Leader || s.leader_address.as_deref() != Some(target) {
+            return;
+        }
+    }
+}
+
 pub async fn run(
     keys: Vec<InstrumentKey>,
     mut status: watch::Receiver<SessionStatus>,
@@ -81,7 +95,18 @@ pub async fn run(
         };
         let url = format!("{}://{target}/ws", if tls.is_some() { "wss" } else { "ws" });
         info!(%session, %url, "relaying from leader");
-        match crate::tls::connect(&url, token.as_deref(), tls.as_ref()).await {
+        // A leader that is going away may still be in the lease when we dial it, and a pod IP
+        // that is gone answers nothing: the dial would wait out its timeout while a new leader
+        // is already serving. Give up on it as soon as the lease names someone else.
+        let connected = tokio::select! {
+            r = crate::tls::connect(&url, token.as_deref(), tls.as_ref()) => r,
+            _ = leader_moved(&mut status, &target) => {
+                info!(%session, %url, "the leader changed while connecting; dialling the new one");
+                continue;
+            }
+            _ = shutdown.changed() => return,
+        };
+        match connected {
             Err(e) => warn!(%session, %url, error = %e, "relay connect failed"),
             Ok(mut ws) => {
                 let sub = serde_json::json!({"op":"subscribe","keys": keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()});
@@ -105,11 +130,7 @@ pub async fn run(
                                         hub.publish(q.into_quote());
                                     }
                             }
-                            r = status.changed() => {
-                                if r.is_err() || status.borrow().role == ReplicaRole::Leader || status.borrow().leader_address.as_deref() != Some(target.as_str()) {
-                                    break;
-                                }
-                            }
+                            _ = leader_moved(&mut status, &target) => break,
                             _ = shutdown.changed() => return,
                         }
                     }
@@ -123,5 +144,55 @@ pub async fn run(
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             _ = shutdown.changed() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn follower_of(addr: &str) -> SessionStatus {
+        SessionStatus {
+            session: "md".into(),
+            venue: "lmax".into(),
+            role: ReplicaRole::Follower,
+            state: "standby".into(),
+            leader: Some("old".into()),
+            leader_address: Some(addr.into()),
+            last_error: None,
+            next_in: 0,
+            next_out: 0,
+            ready_since: None,
+            quotes: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_to_a_silent_leader_gives_way_to_the_new_one() {
+        // The leader that is going away: the kernel accepts the TCP connection from the
+        // backlog, and nothing ever answers the upgrade, like a pod in its last seconds.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap().to_string();
+        let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next_addr = next.local_addr().unwrap().to_string();
+
+        let (status_tx, status) = watch::channel(follower_of(&silent_addr));
+        let (_stop_tx, stop) = watch::channel(false);
+        tokio::spawn(run(vec![], status, Hub::new(16), Some("me:1".into()), None, None, stop));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The lease moves on while the relay is still waiting for the old leader.
+        let moved = std::time::Instant::now();
+        status_tx.send_modify(|s| {
+            s.leader = Some("new".into());
+            s.leader_address = Some(next_addr.clone());
+        });
+        tokio::time::timeout(Duration::from_secs(3), next.accept())
+            .await
+            .expect("the relay dials the new leader without waiting out the old dial")
+            .unwrap();
+        assert!(moved.elapsed() < Duration::from_secs(2));
+        drop(silent);
     }
 }

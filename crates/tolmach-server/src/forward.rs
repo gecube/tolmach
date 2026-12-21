@@ -80,7 +80,13 @@ impl WsForwarder {
                 }
             };
             let url = format!("{}://{target}/ws", if tls.is_some() { "wss" } else { "ws" });
-            match crate::tls::connect(&url, token.as_deref(), tls.as_ref()).await {
+            // As for quotes (relay.rs): a leader going away may still be in the lease.
+            let connected = tokio::select! {
+                r = crate::tls::connect(&url, token.as_deref(), tls.as_ref()) => r,
+                _ = crate::relay::leader_moved(&mut status, &target) => continue,
+                _ = shutdown.changed() => return,
+            };
+            match connected {
                 Err(e) => warn!(venue = %self.venue, %url, error = %e, "order forwarding: cannot reach the leader"),
                 Ok(mut ws) => {
                     info!(venue = %self.venue, %url, "forwarding orders to the leader");
@@ -107,12 +113,7 @@ impl WsForwarder {
                                             let _ = waiter.send(v);
                                         }
                                 }
-                                r = status.changed() => {
-                                    let s = status.borrow();
-                                    if r.is_err() || s.role == ReplicaRole::Leader || s.leader_address.as_deref() != Some(target.as_str()) {
-                                        break;
-                                    }
-                                }
+                                _ = crate::relay::leader_moved(&mut status, &target) => break,
                                 _ = shutdown.changed() => return,
                             }
                         }
