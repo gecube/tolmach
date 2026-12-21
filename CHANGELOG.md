@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 — 2026-12-21
 
 - **A reverted token edit is back in sync.** When a refused `tokens_file` edit was undone to
   exactly the tokens in force (a `git revert`, say), `tolmach_auth_in_sync` and `/v1/status`
