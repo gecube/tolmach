@@ -213,7 +213,7 @@ mod tests {
         b.tradable = false;
         b.quote_ref = Some("B1".into());
         let quote =
-            Quote::from_depth(InstrumentKey::new("integral", "EUR/USD"), vec![lvl, b], vec![], true, None, Utc::now());
+            Quote::from_depth(InstrumentKey::new("lmax", "EUR/USD"), vec![lvl, b], vec![], true, None, Utc::now());
         let v: serde_json::Value = serde_json::from_slice(&quote_json(&quote, 7)).unwrap();
         assert_eq!(v["bid"], "1.08540");
         assert_eq!(v["bids"][0]["min_size"], "1000");
