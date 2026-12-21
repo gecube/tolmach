@@ -70,7 +70,7 @@ LMAX Global demo (ask LMAX to enable FIX on a demo account) and the
 {"op":"place","client_id":"c1","venue":"binance","symbol":"BTC/USDT","side":"buy",
  "qty":"0.001","type":"limit","price":"30000","tif":"gtc"}
 {"op":"cancel","client_id":"c1"}
-{"op":"orders"}
+{"op":"orders"}                                                 // own orders, plus those see_orders grants
 
 // server → client: the latest quote at once, then every update as it is decoded
 {"type":"quote","venue":"lmax","symbol":"EUR/USD","bid":"1.06767","bid_size":"150",
@@ -80,6 +80,8 @@ LMAX Global demo (ask LMAX to enable FIX on a demo account) and the
 {"type":"ack","op":"place","client_id":"c1","cl_ord_id":"00000w7wnga8cdmo","duplicate":false}
 {"type":"execution","client_id":"c1","status":"filled","symbol":"BTC/USDT","last_px":"45095",
  "avg_px":"45095","cum_qty":"0.0003","order_id":"5345599",...}
+// another owner's order, to a token whose see_orders allows it
+{"type":"order_feed","owner":"uat","venue":"binance","update":{"type":"execution",...}}
 ```
 
 No polling and no batching timer: an update is pushed the moment it is decoded. Each update
@@ -118,11 +120,49 @@ name = "desk"              # also the order owner
 sha256 = "9f2c…"           # from `tolmach token new`; or file = "/var/run/secrets/…"
 allow = ["lmax:*", "binance:BTC/USDT"]
 orders = ["binance"]       # venues this token may trade on
+see_orders = []            # other owners whose orders it may read; "*" = all
 ```
 
 Clients send `Authorization: Bearer <token>`; browsers, which cannot set headers on a
 WebSocket, offer the subprotocols `tolmach.v1, bearer.<token>`. Only hashes live in the
 config. Subscriptions outside a token's `allow` list come back as `denied`.
+
+**Whose orders a token sees.** A token's name is the owner of the orders it places, so names
+must be unique. A token places, cancels, lists and hears about its own orders only: two
+clients on one venue login (say, two environments of one application) never see each other's
+orders. `see_orders` grants reading more, never acting:
+
+```toml
+[[auth.token]]
+name = "ops"
+sha256 = "…"
+see_orders = ["*"]         # every owner's orders, and executions that match no order
+```
+
+`{"op":"orders"}` then lists those owners' orders too, each with its `owner`, and their
+updates arrive as `{"type":"order_feed","owner":…,"venue":…,"update":{…}}`. An execution report
+for a ClOrdID the gateway does not know (an order placed before it took the session over) goes
+to `*` tokens only, as an update of type `unknown_execution` with the empty owner, and is
+counted in `tolmach_orders_unknown_executions_total`.
+
+**Changing tokens without a restart.** Tokens may also live in their own file:
+
+```toml
+[auth]
+mode = "tokens"
+tokens_file = "/etc/tolmach/tokens/tokens.toml"   # [[token]] entries, same fields
+reload_seconds = 5                                 # default
+```
+
+The gateway re-reads that file, and every token `file`, while it runs. A valid change applies
+within `reload_seconds`, without restarting anything and without touching a venue session. A
+change that does not parse or validate is refused whole: the previous tokens stay in force,
+`tolmach_auth_reload_failures_total` counts it and `tolmach_auth_in_sync` drops to 0 until the
+file is fixed. Connections whose token was removed, or whose rights changed, are closed with
+WebSocket code 4001; the client reconnects and gets the new rights (or a 401). Connections whose
+token is unchanged stay. `/v1/status` shows the reload `generation`. In Kubernetes, mount the
+file from a ConfigMap as a directory (not `subPath`, which never updates), and give that
+ConfigMap a fixed name, so editing it does not roll the pods.
 
 ## TLS
 
@@ -142,7 +182,7 @@ CLI takes `--ca-file` for a private CA: `tolmach watch wss://… --ca-file ca.cr
 The gateway issues ClOrdIDs (16 characters, fit for every bundled venue), so clients sharing a
 venue session never collide. `client_id` is the client's idempotency key: placing the same one
 twice returns the existing order instead of sending a second. Executions go only to the token
-that placed the order.
+that placed the order, and to tokens whose `see_orders` names its owner.
 
 ```sh
 tolmach order --token-file desk.token place --client-id c1 --venue binance \
