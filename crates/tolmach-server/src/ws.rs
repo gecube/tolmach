@@ -6,12 +6,17 @@
 //!   `{"op":"ping","id":1}`;
 //!   orders: `{"op":"place","client_id":"c1","venue":"binance","symbol":"BTC/USDT",
 //!   "side":"buy","qty":"0.001","type":"limit","price":"30000","tif":"gtc"}`,
-//!   `{"op":"cancel","client_id":"c1"}`, `{"op":"orders"}`
+//!   `{"op":"cancel","client_id":"c1"}`, `{"op":"orders"}` (the token's own orders, and those of
+//!   the owners its `see_orders` names, each with its `owner`)
 //! * server → `{"type":"quote",...}` (snapshot first, then every update),
 //!   `{"type":"status",...}` per feed, `{"type":"subscribed","req_id":..,"keys":[...],
 //!   "unknown":[...],"denied":[...]}` (the `req_id` of the subscribe, if it had one), `{"type":"instruments",...}`, `{"type":"pong",...}`,
 //!   `{"type":"ack",...}`, `{"type":"execution"|"rejected"|"cancel_rejected",...}`,
-//!   `{"type":"orders",...}`, `{"type":"error",...}`
+//!   `{"type":"orders",...}`, `{"type":"error",...}`; another owner's order update, for a token
+//!   that may see it: `{"type":"order_feed","owner":"..","venue":"..","update":{..}}`
+//!
+//! When the token's rights change or it is removed while connected (see [`crate::auth`]), the
+//! server closes the connection with code 4001; reconnecting picks up the new rights.
 //!
 //! Each update is pushed the moment it is decoded: no polling, no batching timer. A client
 //! that cannot keep up skips to the newest quote per instrument instead of slowing others.
@@ -38,7 +43,7 @@ use tolmach_model::{InstrumentKey, Symbol, VenueId};
 use tracing::Instrument;
 use tracing::info;
 
-use crate::auth::{AuthMode, Authenticator, Principal, SUBPROTOCOL};
+use crate::auth::{AuthMode, LiveAuth, Principal, SUBPROTOCOL};
 use crate::telemetry;
 
 #[derive(Default)]
@@ -47,6 +52,8 @@ pub struct Metrics {
     pub ws_messages: AtomicU64,
     pub ws_conflated: AtomicU64,
     pub ws_auth_failures: AtomicU64,
+    /// Connections closed because their token was removed or its rights changed.
+    pub ws_revoked: AtomicU64,
 }
 
 pub struct AppState {
@@ -55,7 +62,7 @@ pub struct AppState {
     pub metrics: Metrics,
     pub serving: AtomicBool,
     pub identity: String,
-    pub auth: Authenticator,
+    pub auth: Arc<LiveAuth>,
     pub orders: Arc<OrderRouter>,
     /// Per session: (session, venue, venue → gateway latency).
     pub wire_latency: Vec<(String, String, Arc<tolmach_engine::metrics::Histogram>)>,
@@ -93,7 +100,7 @@ fn unauthorized(st: &AppState, e: impl std::fmt::Display) -> Response {
 }
 
 async fn quotes(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let p = match st.auth.authenticate(&headers) {
+    let p = match st.auth.get().authenticate(&headers) {
         Ok(p) => p,
         Err(e) => return unauthorized(&st, e),
     };
@@ -113,14 +120,20 @@ async fn quotes(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
 }
 
 async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if st.auth.mode() == AuthMode::Tokens
-        && let Err(e) = st.auth.authenticate(&headers)
+    let auth = st.auth.get();
+    if auth.mode() == AuthMode::Tokens
+        && let Err(e) = auth.authenticate(&headers)
     {
         return unauthorized(&st, e);
     }
     let sessions: Vec<SessionStatus> = st.sessions.iter().map(|r| r.borrow().clone()).collect();
     Json(serde_json::json!({
         "identity": st.identity,
+        "auth": {
+            "generation": st.auth.generation(),
+            "tokens": auth.len(),
+            "in_sync": st.auth.in_sync.load(Ordering::Relaxed),
+        },
         "sessions": sessions,
         "feeds": st.hub.status_snapshot(),
     }))
@@ -154,6 +167,31 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
     );
     let _ = writeln!(
         s,
+        "# TYPE tolmach_ws_revoked_total counter\ntolmach_ws_revoked_total {}",
+        m.ws_revoked.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        s,
+        "# TYPE tolmach_auth_reloads_total counter\ntolmach_auth_reloads_total {}",
+        st.auth.reloads.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        s,
+        "# TYPE tolmach_auth_reload_failures_total counter\ntolmach_auth_reload_failures_total {}",
+        st.auth.reload_failures.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        s,
+        "# TYPE tolmach_auth_in_sync gauge\ntolmach_auth_in_sync {}",
+        u8::from(st.auth.in_sync.load(Ordering::Relaxed))
+    );
+    let _ = writeln!(
+        s,
+        "# TYPE tolmach_orders_unknown_executions_total counter\ntolmach_orders_unknown_executions_total {}",
+        st.orders.unknown_executions()
+    );
+    let _ = writeln!(
+        s,
         "# TYPE tolmach_session_ready gauge\n# TYPE tolmach_session_leader gauge\n# TYPE tolmach_session_quotes_total counter"
     );
     let _ = writeln!(s, "# TYPE tolmach_wire_latency_seconds histogram");
@@ -174,7 +212,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, headers: HeaderMap, State(st): State<Arc<AppState>>) -> Response {
-    let principal = match st.auth.authenticate(&headers) {
+    let principal = match st.auth.get().authenticate(&headers) {
         Ok(p) => p,
         Err(e) => return unauthorized(&st, e),
     };
@@ -393,7 +431,22 @@ async fn handle_op(
                 }
             }
         }
-        "orders" => out.push(json(serde_json::json!({"type":"orders","orders":st.orders.orders_of(&owner).await}))),
+        "orders" => {
+            // Its own orders; a token's `see_orders` adds others (a relayed request acts for
+            // the owner it names, so only that owner's orders).
+            let mut orders = Vec::new();
+            if op.on_behalf_of.is_none() && p.sees_all_orders() {
+                orders = st.orders.all_orders().await;
+            } else {
+                orders.extend(st.orders.orders_of(&owner).await);
+                if op.on_behalf_of.is_none() {
+                    for o in p.other_owners_seen() {
+                        orders.extend(st.orders.orders_of(o).await);
+                    }
+                }
+            }
+            out.push(json(serde_json::json!({"type":"orders","orders":orders})))
+        }
         "order_feed" if p.internal => {
             // A standby replica wants this replica's own order updates for one venue.
             feeds.insert(op.venue.clone().unwrap_or_else(|| "*".into()));
@@ -416,6 +469,7 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
     let mut feeds = std::collections::HashSet::new();
     let mut status_rx = st.hub.status();
     let mut order_rx = st.orders.subscribe();
+    let mut auth_rx = st.auth.subscribe();
     let mut ok = true;
     for f in st.hub.status_snapshot() {
         ok &= tx.send(json(serde_json::json!({"type":"status","feed":f}))).await.is_ok();
@@ -473,6 +527,16 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
             u = order_rx.recv() => {
                 match u {
                     Ok(u) if u.owner == p.name => ok = tx.send(text(&u.json)).await.is_ok(),
+                    // Another owner's update, for a client token allowed to see it.
+                    Ok(u) if !p.internal && p.sees_orders_of(&u.owner) => {
+                        let wrapped = format!(
+                            r#"{{"type":"order_feed","owner":{},"venue":{},"update":{}}}"#,
+                            serde_json::Value::String(u.owner.clone()),
+                            serde_json::Value::String(u.venue.clone()),
+                            String::from_utf8_lossy(&u.json)
+                        );
+                        ok = tx.send(Message::Text(wrapped.into())).await.is_ok();
+                    }
                     Ok(u) if u.local && (feeds.contains(&u.venue) || feeds.contains("*")) => {
                         let wrapped = format!(
                             r#"{{"type":"order_feed","owner":{},"venue":{},"update":{}}}"#,
@@ -487,6 +551,21 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
                         ok = tx.send(json(serde_json::json!({"type":"error","error":format!("missed {n} order updates; send {{\"op\":\"orders\"}}")}))).await.is_ok();
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            Ok(()) = auth_rx.changed() => {
+                // Tokens were reloaded: keep the connection only if its token still exists
+                // with exactly the same rights.
+                let same = match p.key() {
+                    Some(k) => st.auth.get().lookup(k).is_some_and(|now| *now == *p),
+                    None => true,
+                };
+                if !same {
+                    st.metrics.ws_revoked.fetch_add(1, Ordering::Relaxed);
+                    info!(principal = %p.name, "token removed or its rights changed: closing the connection");
+                    let close = axum::extract::ws::CloseFrame { code: 4001, reason: "token changed; reconnect".into() };
+                    let _ = tx.send(Message::Close(Some(close))).await;
+                    break;
                 }
             }
             Ok(()) = status_rx.changed() => {

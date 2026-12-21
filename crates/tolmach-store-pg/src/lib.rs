@@ -302,6 +302,15 @@ impl OrderStore for PgOrderStore {
         rows.iter().map(record).collect()
     }
 
+    async fn list_all(&self) -> Result<Vec<OrderRecord>, StoreError> {
+        let c = self.pool.get().await.map_err(err)?;
+        let rows = c
+            .query(&format!("SELECT {COLS} FROM tolmach_order ORDER BY created_at, cl_ord_id"), &[])
+            .await
+            .map_err(err)?;
+        rows.iter().map(record).collect()
+    }
+
     async fn open(&self, venue: &str) -> Result<Vec<OrderRecord>, StoreError> {
         let c = self.pool.get().await.map_err(err)?;
         let rows = c

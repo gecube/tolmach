@@ -11,6 +11,10 @@
 //!   reaches the venue minutes later, after a failover, is worse than a clear refusal.
 //! * When a replica becomes the ready leader of an order session it reconciles: it asks the
 //!   venue for the status of every open order in the store (where the venue supports it).
+//! * An execution report for a ClOrdID the store does not know (an order placed before the
+//!   gateway took the session over, or by another client on the same login) reaches no owner.
+//!   It is counted and published under the empty owner, so only a token that may see every
+//!   owner's orders receives it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,6 +87,7 @@ pub struct OrderRouter {
     updates: broadcast::Sender<Arc<OrderUpdate>>,
     counter: AtomicU64,
     node: [u8; 2],
+    unknown_executions: AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -110,6 +115,7 @@ impl OrderRouter {
             updates: broadcast::channel(4096).0,
             counter: AtomicU64::new(0),
             node: [B36[(h % 36) as usize], B36[((h / 36) % 36) as usize]],
+            unknown_executions: AtomicU64::new(0),
         })
     }
 
@@ -264,9 +270,23 @@ impl OrderRouter {
         Ok(id)
     }
 
+    /// Execution reports that matched no order in the store.
+    pub fn unknown_executions(&self) -> u64 {
+        self.unknown_executions.load(Ordering::Relaxed)
+    }
+
     /// The owner's orders, as JSON values.
     pub async fn orders_of(&self, owner: &str) -> Vec<serde_json::Value> {
-        let recs = match self.store.list(owner).await {
+        Self::listing(self.store.list(owner).await)
+    }
+
+    /// Every owner's orders, as JSON values, each with its `owner`.
+    pub async fn all_orders(&self) -> Vec<serde_json::Value> {
+        Self::listing(self.store.list_all().await)
+    }
+
+    fn listing(recs: Result<Vec<OrderRecord>, crate::store::StoreError>) -> Vec<serde_json::Value> {
+        let recs = match recs {
             Ok(r) => r,
             Err(e) => {
                 warn!(error = %e, "listing orders");
@@ -276,7 +296,7 @@ impl OrderRouter {
         recs.iter()
             .map(|t| {
                 serde_json::json!({
-                    "client_id": t.client_id, "cl_ord_id": t.order.cl_ord_id, "venue": t.order.venue,
+                    "owner": t.owner, "client_id": t.client_id, "cl_ord_id": t.order.cl_ord_id, "venue": t.order.venue,
                     "symbol": t.order.symbol, "side": t.order.side, "qty": t.order.qty.to_string(),
                     "price": t.order.price.map(|p| p.to_string()), "status": t.status,
                     "cum_qty": t.cum_qty.to_string(), "avg_px": t.avg_px.map(|p| p.to_string()),
@@ -338,7 +358,22 @@ impl OrderRouter {
         match e {
             OrderEvent::Execution(x) => match self.store.apply(&x).await {
                 Ok(Some(rec)) => self.publish(&rec, "execution", execution_json(&x, &rec)),
-                Ok(None) => warn!(cl_ord_id = %x.cl_ord_id, "execution report for an order we do not know"),
+                Ok(None) => {
+                    self.unknown_executions.fetch_add(1, Ordering::Relaxed);
+                    warn!(cl_ord_id = %x.cl_ord_id, "execution report for an order we do not know");
+                    let json = serde_json::to_vec(&UpdateJson {
+                        kind: "unknown_execution",
+                        client_id: "",
+                        body: unknown_execution_json(&x),
+                    })
+                    .expect("serialises");
+                    let _ = self.updates.send(Arc::new(OrderUpdate {
+                        owner: String::new(),
+                        venue: x.venue.to_string(),
+                        json: Bytes::from(json),
+                        local: true,
+                    }));
+                }
                 Err(err) => warn!(error = %err, "storing an execution report"),
             },
             OrderEvent::CancelReject(c) => {
@@ -364,6 +399,17 @@ impl OrderRouter {
             }
         }
     }
+}
+
+/// An execution report that matched no order: only what the venue said.
+fn unknown_execution_json(x: &Execution) -> serde_json::Value {
+    let d = |v: Option<rust_decimal::Decimal>| v.map(|x| x.to_string());
+    serde_json::json!({
+        "venue": x.venue, "cl_ord_id": x.cl_ord_id, "orig_cl_ord_id": x.orig_cl_ord_id, "order_id": x.order_id,
+        "exec_id": x.exec_id, "status": x.status, "symbol": x.symbol, "side": x.side,
+        "last_qty": d(x.last_qty), "last_px": d(x.last_px), "cum_qty": d(x.cum_qty), "leaves_qty": d(x.leaves_qty),
+        "avg_px": d(x.avg_px), "text": x.text, "transact_time": x.transact_time,
+    })
 }
 
 fn execution_json(x: &Execution, rec: &OrderRecord) -> serde_json::Value {
@@ -444,6 +490,26 @@ mod tests {
                 other => return other,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_execution_for_an_unknown_order_reaches_no_owner() {
+        let r = OrderRouter::new(Arc::new(MemoryOrderStore::new()), "replica-a");
+        let (tx, _rx) = mpsc::channel(8);
+        let (ev_tx, _) = broadcast::channel(8);
+        let (_st_tx, st_rx) = watch::channel(status(Role::Leader, "ready"));
+        r.attach("binance", tx, ev_tx.subscribe(), st_rx, None);
+        let mut updates = r.subscribe();
+        ev_tx.send(OrderEvent::Execution(exec("placed-elsewhere", OrderStatus::Filled))).unwrap();
+        let u = updates.recv().await.unwrap();
+        assert_eq!(u.owner, "", "published under the empty owner");
+        let v: serde_json::Value = serde_json::from_slice(&u.json).unwrap();
+        assert_eq!(
+            (v["type"].as_str(), v["cl_ord_id"].as_str()),
+            (Some("unknown_execution"), Some("placed-elsewhere"))
+        );
+        assert_eq!(r.unknown_executions(), 1);
+        assert!(r.all_orders().await.is_empty(), "nothing stored");
     }
 
     #[tokio::test]

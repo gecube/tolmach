@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-12-21
+
+- **Whose orders a token sees, set per token.** A token still places, cancels and lists only
+  its own orders and hears only their updates. New `see_orders = ["owner", …]` or `["*"]` lets
+  a token also read other owners' orders: `{"op":"orders"}` lists them, each with its `owner`,
+  and their updates arrive as `{"type":"order_feed","owner":…,"venue":…,"update":…}`. Read only:
+  cancelling stays with the owner. Every listed order now carries `owner`.
+- **Tokens change without a restart.** New `auth.tokens_file` (`[[token]]` entries) and
+  `auth.reload_seconds` (default 5). The gateway re-reads that file and every token `file` while
+  it runs. A valid change applies without touching venue sessions. An invalid one is refused
+  whole and the previous tokens stay. Connections whose token was removed or whose rights
+  changed are closed with code 4001, and the others stay. New metrics:
+  `tolmach_auth_reloads_total`, `tolmach_auth_reload_failures_total`, `tolmach_auth_in_sync`,
+  `tolmach_ws_revoked_total`. `/v1/status` gains `auth.generation`, `auth.tokens` and
+  `auth.in_sync`.
+- **Execution reports for unknown orders are no longer silent.** They are counted
+  (`tolmach_orders_unknown_executions_total`) and delivered to `see_orders = ["*"]` tokens as
+  `unknown_execution` updates under the empty owner, and to nobody else.
+- **Token names must be unique** (the name is the order owner). A config with two tokens of one
+  name, or an empty name, is now refused.
+- API: `OrderStore::list_all`, `OrderRouter::all_orders` and `unknown_executions`;
+  `tolmach_server::auth::LiveAuth`; `ws::AppState::auth` is an `Arc<LiveAuth>`.
+
 ## 0.2.5 — 2026-12-19
 
 - **Traces over OTLP.** `tolmach serve` exports a span per client operation (`ws place`,

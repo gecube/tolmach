@@ -107,6 +107,8 @@ pub trait OrderStore: Send + Sync {
     /// By ClOrdID; a cancel request's id resolves to the order it cancels.
     async fn by_cl_ord_id(&self, id: &str) -> Result<Option<OrderRecord>, StoreError>;
     async fn list(&self, owner: &str) -> Result<Vec<OrderRecord>, StoreError>;
+    /// Every owner's orders: for a token that may see all of them (`see_orders = ["*"]`).
+    async fn list_all(&self) -> Result<Vec<OrderRecord>, StoreError>;
     /// Orders not yet final on `venue`: what a new leader reconciles.
     async fn open(&self, venue: &str) -> Result<Vec<OrderRecord>, StoreError>;
 }
@@ -188,6 +190,13 @@ impl OrderStore for MemoryOrderStore {
     async fn list(&self, owner: &str) -> Result<Vec<OrderRecord>, StoreError> {
         let m = self.m.lock().unwrap();
         let mut v: Vec<_> = m.orders.values().filter(|r| r.owner == owner).cloned().collect();
+        v.sort_by(|a, b| a.order.cl_ord_id.cmp(&b.order.cl_ord_id));
+        Ok(v)
+    }
+
+    async fn list_all(&self) -> Result<Vec<OrderRecord>, StoreError> {
+        let m = self.m.lock().unwrap();
+        let mut v: Vec<_> = m.orders.values().cloned().collect();
         v.sort_by(|a, b| a.order.cl_ord_id.cmp(&b.order.cl_ord_id));
         Ok(v)
     }
@@ -282,6 +291,10 @@ pub mod conformance {
         assert_eq!((rej.status, rej.text.as_deref()), (OrderStatus::Rejected, Some("OUTSIDE_ALLOWED_PRICE_RANGE")));
         assert!(s.apply(&exec(&id("nope"), None, OrderStatus::New, 0)).await.unwrap().is_none());
         assert_eq!(s.list(&owner).await.unwrap().len(), 1);
+        let all: Vec<_> =
+            s.list_all().await.unwrap().into_iter().filter(|r| r.owner.starts_with(prefix)).map(|r| r.owner).collect();
+        assert_eq!(all.len(), 2, "both owners' orders: {all:?}");
+        assert!(all.contains(&owner) && all.contains(&id("other")));
         assert_eq!(s.by_client(&owner, "c1").await.unwrap().unwrap().order.cl_ord_id, id("A"));
         assert!(s.open(&venue).await.unwrap().is_empty());
     }

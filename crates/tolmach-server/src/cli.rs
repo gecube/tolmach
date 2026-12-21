@@ -272,7 +272,7 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
         .with_context(|| format!("binding {}", cfg.server.listen))?;
     let coord = coordinator(&cfg).await?;
     let hub = Hub::new(cfg.server.client_lag);
-    let authenticator = auth::Authenticator::from_config(&cfg.auth)?;
+    let authenticator = auth::LiveAuth::load(&cfg.auth)?;
     let relay_token = match &cfg.server.relay_token_file {
         Some(f) => Some(
             std::fs::read_to_string(config::expand_home(f))
@@ -413,6 +413,9 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
         wire_latency: wire,
         fanout_latency: Default::default(),
     });
+    if auth::LiveAuth::reloadable(&cfg.auth) {
+        tasks.push(tokio::spawn(state.auth.clone().watch(cfg.auth.clone(), stop_rx.clone())));
+    }
     info!(listen = %cfg.server.listen, identity = %cfg.identity(), sessions = cfg.sessions.len(), "tolmach serving");
     state.serving.store(true, Ordering::Release);
     let app = ws::router(state.clone());
