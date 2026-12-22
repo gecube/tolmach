@@ -110,7 +110,9 @@ specification is under NDA belongs in a private crate that depends on tolmach.
 1. **Standby** until the coordinator grants the lease (followers learn the leader's address).
 2. **Leader term**: restore sequence numbers from the lease state if the epoch matches,
    persist a ceiling before sending anything, start the renew loop.
-3. Wait while the venue is closed; reset numbers when the epoch moves; connect (Nagle off,
+3. Wait while the venue is closed; reset numbers when the epoch moves, and log on in the new
+   FIX session only once the lease carries its epoch (a successor reading the old epoch would
+   start at 1 behind the venue); connect (Nagle off,
    rustls with post-quantum key exchange); log on; subscribe (queued behind the ready gate).
 4. Run: decode → session → adapter → hub. Tick every 100 ms for timers and housekeeping.
 5. On disconnect: back off exponentially. If not ready for too long while the venue is open,

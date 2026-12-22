@@ -156,6 +156,8 @@ impl Fence {
 struct Shared {
     seq: SeqNums,
     epoch: Option<DateTime<Utc>>,
+    /// The epoch the lease carries (the last successful write).
+    persisted_epoch: Option<DateTime<Utc>>,
     persisted_ceiling: u64,
     wanted_ceiling: u64,
     last_progress: Instant,
@@ -366,6 +368,7 @@ impl SessionDriver {
         let shared = Arc::new(Mutex::new(Shared {
             seq,
             epoch,
+            persisted_epoch: epoch,
             persisted_ceiling: first_ceiling,
             wanted_ceiling: first_ceiling,
             last_progress: Instant::now(),
@@ -505,7 +508,14 @@ impl SessionDriver {
                     s.wanted_ceiling = s.wanted_ceiling.max(next_out + self.opts.ceiling_block);
                     early.notify_one();
                 }
-                (next_out, next_out >= s.persisted_ceiling)
+                // A new FIX session: the lease must say so before its first Logon, or a
+                // successor would take the numbers we are about to use for the old session's
+                // and start at 1 behind us.
+                let epoch_unsaved = s.persisted_epoch != s.epoch;
+                if epoch_unsaved {
+                    early.notify_one();
+                }
+                (next_out, next_out >= s.persisted_ceiling || epoch_unsaved)
             };
             if !wait {
                 return true;
@@ -882,7 +892,11 @@ async fn renew_loop(mut c: RenewCtx) {
         match tokio::time::timeout(timing.renew_every * 2, c.coord.renew(&c.lease, &state)).await {
             Ok(Ok(())) => {
                 c.fence.extend(c.base, started + timing.duration - c.margin);
-                c.shared.lock().unwrap().persisted_ceiling = state.next_out_ceiling;
+                {
+                    let mut s = c.shared.lock().unwrap();
+                    s.persisted_ceiling = state.next_out_ceiling;
+                    s.persisted_epoch = state.epoch;
+                }
                 let _ = c.ceiling_tx.send(state.next_out_ceiling);
             }
             Ok(Err(CoordError::Lost(by))) => {

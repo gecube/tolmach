@@ -25,6 +25,13 @@
   `new` after `filled`). The order store now recognises a report by its ExecID (except `0` and
   empty, used on status answers) and the router does not publish a repeat. Postgres checks it
   under the order's row lock and no longer stores the repeat in `tolmach_execution`.
+- **A successor after the daily break no longer starts behind the venue.** At a break that
+  restarts sequence numbers the leader reset its numbers and logged on at 1 even when the
+  renewal writing the new epoch into the lease had not succeeded. If it then died, its
+  successor read the old epoch, started at 1 as well and was refused "MsgSeqNum too low"; the
+  0.2.4 recovery healed that only on venues that name the number they expect, and the
+  successor asked for a resend of the whole new session. The leader now waits for the new
+  epoch to be persisted before its first Logon in it.
 - **Library.** Breaking for custom `OrderStore` implementations: `OrderStore::apply` returns
   `Option<Applied>` (`Applied { record, repeat }`) instead of `Option<OrderRecord>`, and must
   flag a report whose ExecID (`store::exec_key`) the order already has as a repeat without

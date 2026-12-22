@@ -170,6 +170,11 @@ pub struct AcceptorState {
     pub replayed: u64,
     /// Logouts received from a logged-on client.
     pub logouts: u64,
+    /// Logons refused because their MsgSeqNum was below the number expected.
+    pub refused_low: u64,
+    /// Every Logon accepted: its MsgSeqNum and the number of daily resets before it.
+    pub accepted: Vec<(u64, u64)>,
+    pub resets: u64,
 }
 
 /// A FIX acceptor over TCP that, like most venues, keeps sequence numbers across
@@ -240,6 +245,19 @@ impl Acceptor {
         }
         let mut st = self.st.lock().unwrap();
         Self::close(&mut st, id);
+    }
+
+    /// The daily break: every connection closed, sequence numbers restart at 1.
+    pub fn reset(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.writers.clear();
+        st.active = None;
+        st.gap = false;
+        st.held.clear();
+        st.expect_in = 1;
+        st.out_seq = 1;
+        st.log.clear();
+        st.resets += 1;
     }
 
     fn emit(st: &mut AcceptorState, id: u64, m: OutMsg, app: bool) {
@@ -329,12 +347,15 @@ impl Acceptor {
             return;
         }
         if seq < st.expect_in {
+            st.refused_low += 1;
             let text = format!("MsgSeqNum too low, expecting {} but received {seq}", st.expect_in);
             Self::emit(st, id, OutMsg::new("5").with(58, text), false);
             Self::close(st, id);
             return;
         }
         st.active = Some(id);
+        let resets = st.resets;
+        st.accepted.push((seq, resets));
         Self::emit(st, id, OutMsg::new("A").with(98, 0).with(108, 1), false);
         if seq == st.expect_in {
             st.expect_in = seq + 1;
