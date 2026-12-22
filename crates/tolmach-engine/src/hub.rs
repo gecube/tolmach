@@ -88,6 +88,15 @@ pub struct FeedStatus {
 struct Topic {
     tx: broadcast::Sender<Arc<QuoteUpdate>>,
     latest: RwLock<Option<Arc<QuoteUpdate>>>,
+    published: AtomicU64,
+}
+
+/// One instrument's quote count and the time its latest quote was received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstrumentStats {
+    pub key: InstrumentKey,
+    pub quotes: u64,
+    pub last_recv: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub struct Hub {
@@ -121,7 +130,13 @@ impl Hub {
         }
         let mut w = self.topics.write().unwrap();
         w.entry(key.clone())
-            .or_insert_with(|| Arc::new(Topic { tx: broadcast::channel(self.capacity).0, latest: RwLock::new(None) }))
+            .or_insert_with(|| {
+                Arc::new(Topic {
+                    tx: broadcast::channel(self.capacity).0,
+                    latest: RwLock::new(None),
+                    published: AtomicU64::new(0),
+                })
+            })
             .clone()
     }
 
@@ -132,6 +147,7 @@ impl Hub {
         let update = Arc::new(QuoteUpdate { quote, json, seq });
         *topic.latest.write().unwrap() = Some(update.clone());
         let _ = topic.tx.send(update.clone());
+        topic.published.fetch_add(1, Ordering::Relaxed);
         self.published.fetch_add(1, Ordering::Relaxed);
         update
     }
@@ -161,6 +177,24 @@ impl Hub {
 
     pub fn published_total(&self) -> u64 {
         self.published.load(Ordering::Relaxed)
+    }
+
+    /// Per instrument, sorted by key: quotes published and when the latest was received.
+    /// Declared instruments without a quote yet are listed with none.
+    pub fn instrument_stats(&self) -> Vec<InstrumentStats> {
+        let mut v: Vec<_> = self
+            .topics
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(k, t)| InstrumentStats {
+                key: k.clone(),
+                quotes: t.published.load(Ordering::Relaxed),
+                last_recv: t.latest.read().unwrap().as_ref().map(|u| u.quote.recv_time),
+            })
+            .collect();
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v
     }
 
     pub fn set_status(&self, s: FeedStatus) {
@@ -221,6 +255,21 @@ mod tests {
         assert!(v["bids"][0].get("tradable").is_none(), "tradable is the default");
         assert_eq!(v["bids"][1]["tradable"], false);
         assert!(v.get("asks").is_none(), "empty sides are left out");
+    }
+
+    #[test]
+    fn stats_per_instrument() {
+        let hub = Hub::new(4);
+        hub.declare(InstrumentKey::new("lmax", "GBP/USD"));
+        hub.publish(q(106767));
+        let last = hub.publish(q(106768)).quote.recv_time;
+        let s = hub.instrument_stats();
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            s[0],
+            InstrumentStats { key: InstrumentKey::new("lmax", "EUR/USD"), quotes: 2, last_recv: Some(last) }
+        );
+        assert_eq!(s[1], InstrumentStats { key: InstrumentKey::new("lmax", "GBP/USD"), quotes: 0, last_recv: None });
     }
 
     #[tokio::test]

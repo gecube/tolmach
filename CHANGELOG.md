@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **Metrics to alert on without reading logs.** `/metrics` gains:
+  - `tolmach_session_scheduled`: 1 while the venue's schedule holds a session open, so an alert
+    on a session that is not ready can skip the daily break and the weekend;
+  - per session, counters of Logons accepted and refused, MsgSeqNum too low, session Rejects,
+    gaps, sequence resets by the schedule and rejected subscriptions, and
+    `tolmach_session_disconnects_total` with a `reason` (`schedule`, `logout`, `connection`, …);
+  - per instrument, `tolmach_instrument_quotes_total` and
+    `tolmach_instrument_last_quote_timestamp_seconds`, so one quiet instrument shows;
+  - per client token, connections open, opened and closed;
+  - `tolmach_build_info{version}`.
+
+  Every family now has HELP and TYPE once and keeps its samples together. With more than one
+  session the samples used to interleave, which strict parsers refuse. The README lists the
+  metrics and example alerts.
+- **Library:** `DriverHandle` carries the session's `counters` and `schedule`; `AppState`'s
+  `wire_latency` becomes `session_metrics`; new `Hub::instrument_stats`. The reason labels are
+  `tolmach_engine::metrics::DISCONNECT_REASONS`.
+
 ## 0.3.1 — 2026-12-21
 
 - **A reverted token edit is back in sync.** When a refused `tokens_file` edit was undone to

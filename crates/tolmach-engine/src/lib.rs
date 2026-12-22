@@ -19,7 +19,7 @@ pub mod transport;
 
 pub use coord::{Coordinator, LeaseState, LocalCoordinator};
 pub use driver::{OrderCommand, Role as ReplicaRole, SessionDriver, SessionSpec, SessionStatus};
-pub use hub::{Hub, QuoteUpdate};
+pub use hub::{Hub, InstrumentStats, QuoteUpdate};
 pub use orders::{OrderError, OrderForwarder, OrderRouter, OrderUpdate, Placed};
 pub use store::{MemoryOrderStore, OrderRecord, OrderStore};
 pub use transport::Endpoint;

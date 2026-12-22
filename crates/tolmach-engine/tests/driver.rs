@@ -249,6 +249,65 @@ fn key() -> InstrumentKey {
 
 // ---------- tests ----------
 
+/// The test venue with a one-second daily break two seconds from now, after which sequence
+/// numbers restart: the shape of a spot FX venue's 17:00 New York break.
+struct BreakingVenue(Schedule);
+
+impl BreakingVenue {
+    fn soon() -> Self {
+        use chrono::{Datelike, Timelike};
+        let start = Utc::now().with_nanosecond(0).unwrap() + chrono::Duration::seconds(2);
+        let end = start + chrono::Duration::seconds(1);
+        let day = start.weekday();
+        Self(Schedule::always().with_daily_break(start.time(), end.time(), &[day]).resetting_at_break())
+    }
+}
+
+impl Venue for BreakingVenue {
+    fn id(&self) -> &'static str {
+        "test"
+    }
+    fn session(&self, s: &SessionSettings) -> Result<SessionParts, VenueError> {
+        let mut parts = TestVenue.session(s)?;
+        parts.schedule = self.0.clone();
+        Ok(parts)
+    }
+    fn market_data(&self, s: &SessionSettings) -> Result<Box<dyn MarketDataAdapter>, VenueError> {
+        TestVenue.market_data(s)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_break_is_counted_as_a_scheduled_disconnect_and_a_reset() {
+    use chrono::Timelike;
+    // The break must not straddle midnight.
+    let secs = Utc::now().num_seconds_from_midnight();
+    if secs > 86_390 {
+        tokio::time::sleep(Duration::from_secs(u64::from(86_400 - secs) + 1)).await;
+    }
+    let (port, _) = acceptor().await;
+    let hub = Hub::new(64);
+    let (driver, handle) = SessionDriver::new(
+        spec(port),
+        Arc::new(BreakingVenue::soon()),
+        hub.clone(),
+        LocalCoordinator::new("solo"),
+        opts(),
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(driver.run(stop_rx));
+    let c = handle.counters.clone();
+    wait_for("logged on twice", Duration::from_secs(10), || c.logons.load(Ordering::SeqCst) >= 2).await;
+    wait_for("ready after the break", Duration::from_secs(5), || handle.status.borrow().state == "ready").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+
+    assert_eq!(c.seq_resets.load(Ordering::SeqCst), 1, "the break began a new FIX session");
+    let ended: Vec<_> = c.disconnects().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(ended, [("schedule", 1), ("shutdown", 1)]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_replica_streams_quotes_and_logs_out_on_shutdown() {
     let (port, stats) = acceptor().await;
@@ -264,6 +323,13 @@ async fn single_replica_streams_quotes_and_logs_out_on_shutdown() {
     stop_tx.send(true).unwrap();
     task.await.unwrap();
     assert_eq!(stats.logouts.load(Ordering::SeqCst), 1, "graceful Logout on shutdown");
+
+    let c = &handle.counters;
+    assert_eq!(c.logons.load(Ordering::SeqCst), 1);
+    assert_eq!(c.logon_rejects.load(Ordering::SeqCst), 0);
+    let ended: Vec<_> = c.disconnects().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(ended, [("shutdown", 1)]);
+    assert_eq!(hub.instrument_stats().iter().map(|i| i.quotes).sum::<u64>(), hub.published_total());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -543,6 +609,12 @@ async fn cold_start_takes_the_number_the_venue_expects_after_raising_the_ceiling
         coord.writes.lock().unwrap().iter().any(|(s, at)| s.next_out_ceiling > 7000 && *at <= second_logon_at);
     assert!(covered, "the out-ceiling above 7000 is persisted before the Logon at 7000 goes out");
     assert!(handle.status.borrow().next_out > 7000);
+
+    let c = &handle.counters;
+    assert_eq!(c.logon_rejects.load(Ordering::SeqCst), 1, "the refused Logon is counted");
+    assert_eq!(c.logons.load(Ordering::SeqCst), 1);
+    let ended: Vec<_> = c.disconnects().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(ended, [("logon_rejected", 1)], "the refusal ended the first connection");
 
     stop_tx.send(true).unwrap();
     task.await.unwrap();
