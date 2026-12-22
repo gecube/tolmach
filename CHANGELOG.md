@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-22
 
 - **Metrics to alert on without reading logs.** `/metrics` gains:
   - `tolmach_session_scheduled`: 1 while the venue's schedule holds a session open, so an alert
@@ -16,9 +16,9 @@
   Every family now has HELP and TYPE once and keeps its samples together. With more than one
   session the samples used to interleave, which strict parsers refuse. The README lists the
   metrics and example alerts.
-- **Library:** `DriverHandle` carries the session's `counters` and `schedule`; `AppState`'s
-  `wire_latency` becomes `session_metrics`; new `Hub::instrument_stats`. The reason labels are
-  `tolmach_engine::metrics::DISCONNECT_REASONS`.
+- **Library.** Breaking: `AppState`'s `wire_latency` becomes `session_metrics`. `DriverHandle`
+  carries the session's `counters` and `schedule`; new `Hub::instrument_stats`. The reason labels
+  are `tolmach_engine::metrics::DISCONNECT_REASONS`.
 
 ## 0.3.1 — 2026-12-21
 

@@ -11,7 +11,7 @@ executions. It is a set of building blocks and a ready gateway made from them.
 
 ```sh
 cargo add tolmach                          # the building blocks
-docker run ghcr.io/gecube/tolmach:0.3.1    # the gateway (linux/amd64, linux/arm64)
+docker run ghcr.io/gecube/tolmach:0.4.0    # the gateway (linux/amd64, linux/arm64)
 ```
 
 ## What is inside
