@@ -162,7 +162,10 @@ state), and reconciliation after a GapFill covered orders, need durable order st
 * `(owner, client_id)` is the idempotency key; a repeat returns the existing order.
 * An order is handed to a venue session only if this replica is that session's ready leader.
   A command never waits in a queue: a queued order could reach the venue minutes later, after
-  a failover, which is worse than a clear refusal.
+  a failover, which is worse than a clear refusal. When a leader term ends the replica says it
+  is a follower at once (not after its next acquire attempt, which may wait for the
+  coordinator's timeout), and commands still in the driver's channel when a connection or a
+  term ends are refused ("session not ready").
 * Executions, cancel rejects and venue rejects are matched back by ClOrdID (or OrigClOrdID for
   cancels) and published to the owner only.
 * State lives in an `OrderStore`: `MemoryOrderStore` for one process, `PgOrderStore`

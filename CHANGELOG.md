@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **A replica that loses its lease stops taking orders at once.** When a leader term ended
+  (the fence ran out, the lease went to another replica) the status still said leader and
+  ready until the next acquire attempt returned, which with the API server unreachable lasts
+  as long as the client's timeout. Meanwhile the router acked orders into the channel of a
+  driver with no session, and if the replica stayed a standby they were never sent and never
+  refused. The status now says follower as soon as the term ends, and commands left in the
+  channel when a connection or a term ends are refused ("session not ready").
+
 ## 0.4.1 — 2026-12-22
 
 - **A standby follows a new leader at once.** When the leader went away during a rollout, a

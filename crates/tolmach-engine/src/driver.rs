@@ -285,6 +285,8 @@ impl SessionDriver {
                 break;
             }
             // Standby until we hold the lease.
+            // Nothing may wait in the order channel while this replica has no session.
+            self.refuse_queued();
             let acquired = match self.coord.try_acquire(&lease).await {
                 Ok(Some(state)) => state,
                 Ok(None) => {
@@ -315,6 +317,17 @@ impl SessionDriver {
                 s.leader_address = None;
             });
             let handover = self.leader_term(acquired, &mut shutdown).await;
+            // The term is over: say so now. The next try_acquire may take as long as the
+            // coordinator's client timeout, and until it returns the router would take this
+            // replica for the ready leader and queue orders nobody sends.
+            self.status.send_modify(|s| {
+                s.role = Role::Follower;
+                s.state = "standby".into();
+                s.ready_since = None;
+                s.leader = None;
+                s.leader_address = None;
+            });
+            self.refuse_queued();
             self.feed_status(false, "leader");
             if handover {
                 warn!(session = %lease, "handing leadership over");
@@ -460,6 +473,7 @@ impl SessionDriver {
                         _ = lost_notify.notified() => break,
                         _ = shutdown.changed() => break,
                     }
+                    self.refuse_queued();
                     backoff = (backoff * 2).min(self.opts.backoff_max);
                 }
             }
@@ -636,6 +650,9 @@ impl SessionDriver {
             }
         };
         self.orders_rx = orders_rx;
+        // Commands still queued were meant for this connection: refuse them, or they
+        // would go out on a later one (or never).
+        self.refuse_queued();
         session.on_disconnected();
         shared.lock().unwrap().seq = session.seq();
         let _ = wr.shutdown().await;
@@ -757,6 +774,17 @@ impl SessionDriver {
             return Some(ConnEnd::Disconnected("protocol", "session closed".into()));
         }
         None
+    }
+
+    /// Refuses every order or cancel waiting in the channel ("session not ready"), and drops
+    /// status requests: there is no session to send them on.
+    fn refuse_queued(&mut self) {
+        let Some(rx) = self.orders_rx.as_mut() else { return };
+        while let Ok(cmd) = rx.try_recv() {
+            if !matches!(cmd, OrderCommand::Status { .. }) {
+                let _ = self.order_events.send(reject(&cmd, "session not ready"));
+            }
+        }
     }
 
     fn count(&self, e: &SessionEvent) {
