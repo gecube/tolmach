@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+- **A replica that loses its lease stops taking orders at once.** When a leader term ended
+  (the fence ran out, the lease went to another replica) the status still said leader and
+  ready until the next acquire attempt returned, which with the API server unreachable lasts
+  as long as the client's timeout. Meanwhile the router acked orders into the channel of a
+  driver with no session, and if the replica stayed a standby they were never sent and never
+  refused. The status now says follower as soon as the term ends, and commands left in the
+  channel when a connection or a term ends are refused ("session not ready").
+- **An order sent right after Logon is no longer skipped by the venue.** On a venue that keeps
+  sequence numbers across Logons, when ours were ahead of what it expected (after every
+  failover, or a reconnect that lost a message in flight) the venue answered our Logon and
+  asked for a resend one message later. Without a settle window the session was ready at the
+  venue's Logon, so an order or status request sent in between got a number inside our GapFill
+  and the venue skipped it: acked, never booked, never rejected. Such a session now sends a
+  TestRequest when it is logged on and becomes ready on the venue's next message (or after one
+  heartbeat interval). Sessions that reset on Logon (LMAX, Binance, Deribit by default) are
+  unchanged.
+- **A replayed execution report reaches the client once.** A successor starts from the lease's
+  `next_in_floor`, which lags by up to one renewal, and asks the venue for a resend; a venue
+  that resends execution reports delivered again what the old leader had processed, and the
+  router published each of them to the client a second time (the same fill twice, or a stale
+  `new` after `filled`). The order store now recognises a report by its ExecID (except `0` and
+  empty, used on status answers) and the router does not publish a repeat. Postgres checks it
+  under the order's row lock and no longer stores the repeat in `tolmach_execution`.
+- **A successor after the daily break no longer starts behind the venue.** At a break that
+  restarts sequence numbers the leader reset its numbers and logged on at 1 even when the
+  renewal writing the new epoch into the lease had not succeeded. If it then died, its
+  successor read the old epoch, started at 1 as well and was refused "MsgSeqNum too low"; the
+  0.2.4 recovery healed that only on venues that name the number they expect, and the
+  successor asked for a resend of the whole new session. The leader now waits for the new
+  epoch to be persisted before its first Logon in it.
+- **A standby's relayed feed is live only when the leader's is.** The relay marked the feed
+  live as soon as its WebSocket to the leader was up and ignored the leader's own status
+  messages, so while the leader's venue session was down (backoff, a closed schedule) clients
+  of the standby saw the feed live with quotes that did not move. The relay now mirrors the
+  leader's status for the session.
+- **Library.** Breaking for custom `OrderStore` implementations: `OrderStore::apply` returns
+  `Option<Applied>` (`Applied { record, repeat }`) instead of `Option<OrderRecord>`, and must
+  flag a report whose ExecID (`store::exec_key`) the order already has as a repeat without
+  applying it. The conformance suite (`store::conformance`) checks it.
+
 ## 0.4.1 — 2026-12-22
 
 - **A standby follows a new leader at once.** When the leader went away during a rollout, a

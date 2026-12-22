@@ -99,11 +99,16 @@ fn happy_path_then_app_message() {
     let mut s = session(cfg(), SeqNums::default());
     s.on_connected(t0());
     let out = s.on_message(peer("A", 1, "98=0|108=30|"), t0());
+    // Logged on; ready once the venue speaks again, which the TestRequest asks for.
+    assert!(!events(&out).contains(&SessionEvent::Ready));
+    let probe = &sent(&out)[0];
+    assert_eq!((probe.msg_type(), probe.seq_num(), probe.get(112)), ("1", Some(2), Some("TOLMACH-LOGON")));
+    let out = s.on_message(peer("0", 2, "112=TOLMACH-LOGON|"), t0());
     assert!(events(&out).contains(&SessionEvent::Ready));
     let out = s.send_app(subscribe("1", "EUR/USD"), t0()).unwrap();
     let m = &sent(&out)[0];
-    assert_eq!((m.msg_type(), m.seq_num()), ("V", Some(2)));
-    assert_eq!(s.seq(), SeqNums { next_in: 2, next_out: 3 });
+    assert_eq!((m.msg_type(), m.seq_num()), ("V", Some(3)));
+    assert_eq!(s.seq(), SeqNums { next_in: 3, next_out: 4 });
 }
 
 #[test]
@@ -264,9 +269,42 @@ fn resend_request_reports_lost_subscriptions() {
     let t = t0();
     s.on_connected(t);
     s.on_message(peer("A", 1, ""), t);
+    s.on_message(peer("0", 2, "112=TOLMACH-LOGON|"), t);
     let v = sent(&s.send_app(subscribe("1", "EUR/USD"), t).unwrap())[0].seq_num().unwrap();
-    let out = s.on_message(peer("2", 2, &format!("7={v}|16=0|")), t);
+    let out = s.on_message(peer("2", 3, &format!("7={v}|16=0|")), t);
     assert!(events(&out).contains(&SessionEvent::PeerResendRequest { begin: v, end: v, lost_app_seqs: vec![v] }));
+}
+
+/// Our numbers are ahead of what the venue expects (a message lost in flight before a
+/// reconnect, or a successor starting at the persisted ceiling). The venue accepts the Logon,
+/// answers with its own and asks for a resend one message later. An order sent as soon as
+/// the session says ready must not get a number inside the GapFill that answers it: the venue
+/// would skip the order.
+#[test]
+fn an_order_sent_once_ready_is_never_inside_our_own_gapfill() {
+    let mut s = session(cfg(), SeqNums { next_in: 1, next_out: 10 });
+    let t = t0();
+    assert_eq!(sent(&s.on_connected(t))[0].seq_num(), Some(10));
+    let order = || OutMsg::new("D").with(11, "ORDER-1").with(55, "EUR/USD").with(54, 1).with(38, 1000).with(40, 1);
+    s.on_message(peer("A", 1, "98=0|108=30|"), t);
+    let mut order_seq = None;
+    if s.is_ready() {
+        order_seq = sent(&s.send_app(order(), t).unwrap())[0].seq_num();
+    }
+    // The venue last processed 4 from us: it asks for 5 onwards.
+    let out = s.on_message(peer("2", 2, "7=5|16=0|"), t);
+    let gap_fill = &sent(&out)[0];
+    assert_eq!((gap_fill.msg_type(), gap_fill.seq_num(), gap_fill.get(123)), ("4", Some(5), Some("Y")));
+    let new_seq_no = gap_fill.get_u64(36).unwrap();
+    if order_seq.is_none() {
+        assert!(s.is_ready(), "ready once the venue has spoken after its Logon");
+        order_seq = sent(&s.send_app(order(), t).unwrap())[0].seq_num();
+    }
+    let order_seq = order_seq.unwrap();
+    assert!(
+        order_seq >= new_seq_no,
+        "the order at {order_seq} is inside our GapFill to {new_seq_no}: the venue skips it"
+    );
 }
 
 #[test]
@@ -292,15 +330,16 @@ fn binance_style_gap_is_accepted_without_resend() {
 fn out_ceiling_holds_and_releases() {
     let mut s = session(cfg(), SeqNums::default());
     let t = t0();
-    s.set_out_ceiling(Some(3), t);
+    s.set_out_ceiling(Some(4), t);
     s.on_connected(t); // 1
-    s.on_message(peer("A", 1, ""), t);
-    assert_eq!(sent(&s.send_app(subscribe("1", "A"), t).unwrap()).len(), 1); // 2
-    let out = s.send_app(subscribe("2", "B"), t).unwrap(); // 3 would hit the ceiling
+    s.on_message(peer("A", 1, ""), t); // TestRequest 2
+    s.on_message(peer("0", 2, "112=TOLMACH-LOGON|"), t);
+    assert_eq!(sent(&s.send_app(subscribe("1", "A"), t).unwrap()).len(), 1); // 3
+    let out = s.send_app(subscribe("2", "B"), t).unwrap(); // 4 would hit the ceiling
     assert!(sent(&out).is_empty());
-    assert!(events(&out).contains(&SessionEvent::OutCeilingReached { next_out: 3 }));
+    assert!(events(&out).contains(&SessionEvent::OutCeilingReached { next_out: 4 }));
     let out = s.set_out_ceiling(Some(1000), t);
-    assert_eq!(sent(&out)[0].seq_num(), Some(3));
+    assert_eq!(sent(&out)[0].seq_num(), Some(4));
 }
 
 #[test]

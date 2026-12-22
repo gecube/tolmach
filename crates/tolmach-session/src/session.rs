@@ -563,11 +563,20 @@ impl Session {
             return;
         }
         self.state = State::LoggedOn;
-        let settle = self.cfg.settle_after_logon;
+        // A venue that keeps sequence numbers asks for a resend right after its Logon when
+        // ours are ahead of what it expects (a message lost in flight, a successor starting
+        // at the persisted ceiling), possibly in a later read than its Logon. Whatever we
+        // send before that answer falls inside our own GapFill and is skipped. Without a
+        // settle window, wait for the venue's next message and ask for one at once.
+        let probe = self.cfg.settle_after_logon.is_zero() && !self.cfg.reset_on_logon && !peer_reset;
+        let settle = if probe { self.cfg.heartbeat } else { self.cfg.settle_after_logon };
         let c = self.conn.as_mut().unwrap();
         c.logged_on = true;
         c.settle_until = (!settle.is_zero()).then(|| now.mono + settle);
         self.event(SessionEvent::LoggedOn { peer_seq: seq, reset: peer_reset });
+        if probe {
+            self.send(OutMsg::new("1").with(tags::TEST_REQ_ID, "TOLMACH-LOGON"), now);
+        }
         if seq == self.seq.next_in {
             self.seq.next_in += 1;
         } else {

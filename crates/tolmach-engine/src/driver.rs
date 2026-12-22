@@ -156,6 +156,8 @@ impl Fence {
 struct Shared {
     seq: SeqNums,
     epoch: Option<DateTime<Utc>>,
+    /// The epoch the lease carries (the last successful write).
+    persisted_epoch: Option<DateTime<Utc>>,
     persisted_ceiling: u64,
     wanted_ceiling: u64,
     last_progress: Instant,
@@ -285,6 +287,8 @@ impl SessionDriver {
                 break;
             }
             // Standby until we hold the lease.
+            // Nothing may wait in the order channel while this replica has no session.
+            self.refuse_queued();
             let acquired = match self.coord.try_acquire(&lease).await {
                 Ok(Some(state)) => state,
                 Ok(None) => {
@@ -315,6 +319,17 @@ impl SessionDriver {
                 s.leader_address = None;
             });
             let handover = self.leader_term(acquired, &mut shutdown).await;
+            // The term is over: say so now. The next try_acquire may take as long as the
+            // coordinator's client timeout, and until it returns the router would take this
+            // replica for the ready leader and queue orders nobody sends.
+            self.status.send_modify(|s| {
+                s.role = Role::Follower;
+                s.state = "standby".into();
+                s.ready_since = None;
+                s.leader = None;
+                s.leader_address = None;
+            });
+            self.refuse_queued();
             self.feed_status(false, "leader");
             if handover {
                 warn!(session = %lease, "handing leadership over");
@@ -353,6 +368,7 @@ impl SessionDriver {
         let shared = Arc::new(Mutex::new(Shared {
             seq,
             epoch,
+            persisted_epoch: epoch,
             persisted_ceiling: first_ceiling,
             wanted_ceiling: first_ceiling,
             last_progress: Instant::now(),
@@ -460,6 +476,7 @@ impl SessionDriver {
                         _ = lost_notify.notified() => break,
                         _ = shutdown.changed() => break,
                     }
+                    self.refuse_queued();
                     backoff = (backoff * 2).min(self.opts.backoff_max);
                 }
             }
@@ -491,7 +508,14 @@ impl SessionDriver {
                     s.wanted_ceiling = s.wanted_ceiling.max(next_out + self.opts.ceiling_block);
                     early.notify_one();
                 }
-                (next_out, next_out >= s.persisted_ceiling)
+                // A new FIX session: the lease must say so before its first Logon, or a
+                // successor would take the numbers we are about to use for the old session's
+                // and start at 1 behind us.
+                let epoch_unsaved = s.persisted_epoch != s.epoch;
+                if epoch_unsaved {
+                    early.notify_one();
+                }
+                (next_out, next_out >= s.persisted_ceiling || epoch_unsaved)
             };
             if !wait {
                 return true;
@@ -636,6 +660,9 @@ impl SessionDriver {
             }
         };
         self.orders_rx = orders_rx;
+        // Commands still queued were meant for this connection: refuse them, or they
+        // would go out on a later one (or never).
+        self.refuse_queued();
         session.on_disconnected();
         shared.lock().unwrap().seq = session.seq();
         let _ = wr.shutdown().await;
@@ -759,6 +786,17 @@ impl SessionDriver {
         None
     }
 
+    /// Refuses every order or cancel waiting in the channel ("session not ready"), and drops
+    /// status requests: there is no session to send them on.
+    fn refuse_queued(&mut self) {
+        let Some(rx) = self.orders_rx.as_mut() else { return };
+        while let Ok(cmd) = rx.try_recv() {
+            if !matches!(cmd, OrderCommand::Status { .. }) {
+                let _ = self.order_events.send(reject(&cmd, "session not ready"));
+            }
+        }
+    }
+
     fn count(&self, e: &SessionEvent) {
         let c = &self.counters;
         let n = match e {
@@ -854,7 +892,11 @@ async fn renew_loop(mut c: RenewCtx) {
         match tokio::time::timeout(timing.renew_every * 2, c.coord.renew(&c.lease, &state)).await {
             Ok(Ok(())) => {
                 c.fence.extend(c.base, started + timing.duration - c.margin);
-                c.shared.lock().unwrap().persisted_ceiling = state.next_out_ceiling;
+                {
+                    let mut s = c.shared.lock().unwrap();
+                    s.persisted_ceiling = state.next_out_ceiling;
+                    s.persisted_epoch = state.epoch;
+                }
                 let _ = c.ceiling_tx.send(state.next_out_ceiling);
             }
             Ok(Err(CoordError::Lost(by))) => {

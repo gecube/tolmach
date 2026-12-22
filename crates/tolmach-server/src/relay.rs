@@ -117,7 +117,9 @@ pub async fn run(
                         state: if live { "live" } else { "down" }.into(),
                         role: "follower".into(),
                     };
-                    hub.set_status(status_live(true));
+                    // Live as the leader's own feed is: it sends its feed statuses first, then
+                    // on every change. A leader whose venue session is down sends no quotes,
+                    // and an open WebSocket to it says nothing about the feed.
                     loop {
                         tokio::select! {
                             m = ws.next() => {
@@ -128,6 +130,10 @@ pub async fn run(
                                 if let Ok(q) = serde_json::from_str::<QuoteWire>(t.as_str())
                                     && q.kind == "quote" {
                                         hub.publish(q.into_quote());
+                                    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str())
+                                    && v["type"] == "status"
+                                    && v["feed"]["session"] == session.as_str() {
+                                        hub.set_status(status_live(v["feed"]["state"] == "live"));
                                     }
                             }
                             _ = leader_moved(&mut status, &target) => break,
@@ -194,5 +200,28 @@ mod tests {
             .unwrap();
         assert!(moved.elapsed() < Duration::from_secs(2));
         drop(silent);
+    }
+
+    /// A leader whose venue session is down sends its feed status (down) and no quotes. The
+    /// standby's relayed feed must not say live just because the WebSocket is up.
+    #[tokio::test]
+    async fn a_relayed_feed_follows_the_leaders_status() {
+        let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = leader.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (sock, _) = leader.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let _subscribe = ws.next().await;
+            let down = r#"{"type":"status","feed":{"session":"md","venue":"lmax","state":"down","role":"leader"}}"#;
+            ws.send(Message::Text(down.into())).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await; // open, silent
+        });
+        let (_status_tx, status) = watch::channel(follower_of(&addr));
+        let (_stop_tx, stop) = watch::channel(false);
+        let hub = Hub::new(16);
+        tokio::spawn(run(vec![], status, hub.clone(), Some("me:1".into()), None, None, stop));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let feeds = hub.status_snapshot();
+        assert!(feeds.iter().all(|f| f.state != "live"), "the standby says live while the leader is down: {feeds:?}");
     }
 }

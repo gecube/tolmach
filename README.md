@@ -228,7 +228,7 @@ Logout, and the new leader learnt that from the venue.
 | Deribit | Only two subscriptions: full refreshes of 1, 10 or 20 levels, or incremental over the whole book (option `incremental`); instrument names as Deribit's own (`BTC-PERPETUAL`), spot `BTC/USDC` as `BTC_USDC` | adapter |
 | Deribit | MDEntryDate (272) is a full UTCTimestamp, not a date | adapter |
 | any | Venue restarts sequence numbers at a daily break **without** ResetSeqNumFlag | `Schedule::resetting_at_break` |
-| any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | settle window + `PeerResendRequest` re-subscribe |
+| any | Venue asks for a resend right after Logon; messages sent before the answer are swallowed by our own GapFill | ready only once the venue speaks after its Logon (TestRequest), settle window + `PeerResendRequest` re-subscribe |
 
 ## High availability without a database
 
