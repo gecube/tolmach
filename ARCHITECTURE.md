@@ -147,7 +147,9 @@ clock (no clock-skew assumptions), every write a compare-and-swap on `resourceVe
 Persisting exact sequence numbers would mean a write per message. Instead the lease carries:
 
 * `next_in_floor`, which may lag. Expecting a lower number than the venue sends is harmless:
-  we ask for a resend and the venue gap-fills.
+  we ask for a resend and the venue gap-fills, or replays (PossDup) what the old leader already
+  processed. A replayed execution report has an ExecID the order already has: the store
+  applies it once and the router does not publish it again.
 * `next_out_ceiling`, which leads. The leader persists `next_out + block` before it may send
   beyond the previous ceiling (the session's out-ceiling enforces it). A successor starts at
   the ceiling; the venue sees a higher number than it expected, asks us for a resend, and we
@@ -177,7 +179,10 @@ state), and reconciliation after a GapFill covered orders, need durable order st
   (`tolmach-store-pg`) when orders must survive restarts and failovers. The store enforces
   `(owner, client_id)` uniqueness itself, so racing replicas cannot both place a request.
   Execution reports are applied monotonically (filled quantity never goes down, a final state
-  stays final) and every report is kept in `tolmach_execution` for audit.
+  stays final) and every report is kept in `tolmach_execution` for audit. A report with an
+  ExecID the order already has (a venue's replay after a failover) is a repeat
+  (`Applied::repeat`): not applied, not stored and not published again. ExecID 0 and empty,
+  which venues use on status answers, are never repeats.
 * A standby replica forwards order requests to the leader of the venue's order session
   (`WsForwarder`): one WebSocket per order session, authenticated with the relay token, which
   must be `internal` (it may act `on_behalf_of` an owner and receive the order feed). The

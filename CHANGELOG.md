@@ -18,6 +18,17 @@
   TestRequest when it is logged on and becomes ready on the venue's next message (or after one
   heartbeat interval). Sessions that reset on Logon (LMAX, Binance, Deribit by default) are
   unchanged.
+- **A replayed execution report reaches the client once.** A successor starts from the lease's
+  `next_in_floor`, which lags by up to one renewal, and asks the venue for a resend; a venue
+  that resends execution reports delivered again what the old leader had processed, and the
+  router published each of them to the client a second time (the same fill twice, or a stale
+  `new` after `filled`). The order store now recognises a report by its ExecID (except `0` and
+  empty, used on status answers) and the router does not publish a repeat. Postgres checks it
+  under the order's row lock and no longer stores the repeat in `tolmach_execution`.
+- **Library.** Breaking for custom `OrderStore` implementations: `OrderStore::apply` returns
+  `Option<Applied>` (`Applied { record, repeat }`) instead of `Option<OrderRecord>`, and must
+  flag a report whose ExecID (`store::exec_key`) the order already has as a repeat without
+  applying it. The conformance suite (`store::conformance`) checks it.
 
 ## 0.4.1 — 2026-12-22
 

@@ -33,7 +33,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, watch};
 use tolmach_model::order::{CancelOrder, Execution, NewOrder, OrderEvent, OrderStatus};
 pub use tolmach_venue::ClOrdIdFormat;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::driver::{OrderCommand, Role, SessionStatus};
 use crate::store::{Inserted, OrderRecord, OrderStore};
@@ -475,7 +475,10 @@ impl OrderRouter {
                 // A report on a cancel's id answers that cancel.
                 self.pending_cancels.lock().unwrap().remove(&x.cl_ord_id);
                 match self.store.apply(&x).await {
-                    Ok(Some(rec)) => self.publish(&rec, "execution", execution_json(&x, &rec)),
+                    Ok(Some(a)) if a.repeat => {
+                        debug!(cl_ord_id = %x.cl_ord_id, exec_id = ?x.exec_id, "execution report seen before: not published again")
+                    }
+                    Ok(Some(a)) => self.publish(&a.record, "execution", execution_json(&x, &a.record)),
                     Ok(None) => {
                         self.unknown_executions.fetch_add(1, Ordering::Relaxed);
                         warn!(cl_ord_id = %x.cl_ord_id, "execution report for an order we do not know");

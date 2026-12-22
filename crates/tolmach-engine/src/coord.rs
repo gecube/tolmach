@@ -10,7 +10,9 @@
 //! What a successor needs to continue the same FIX session travels with the lease as
 //! [`LeaseState`] — sequence *watermarks*, not exact numbers:
 //! * `next_in_floor` lags the real value. Expecting a lower number than the venue sends is
-//!   harmless: we ask for a resend and the venue gap-fills.
+//!   harmless: we ask for a resend and the venue gap-fills, or replays what the old leader
+//!   already processed. Replayed execution reports are recognised by their ExecID in the
+//!   order store and not published again; market data is superseded by the next update.
 //! * `next_out_ceiling` leads the real value, and the leader never sends at or above it
 //!   without persisting a higher one first. Starting above what the venue expects is
 //!   harmless: the venue asks us for a resend and we gap-fill.

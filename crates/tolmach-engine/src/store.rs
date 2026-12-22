@@ -77,6 +77,22 @@ impl OrderRecord {
     }
 }
 
+/// What [`OrderStore::apply`] did with an execution report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Applied {
+    /// The order afterwards.
+    pub record: OrderRecord,
+    /// The order already had a report with this ExecID: a venue's replay (PossDup) after a
+    /// failover or a reconnect. Nothing changed, and nothing is to be published again.
+    pub repeat: bool,
+}
+
+/// The ExecID that identifies a report, if it does: venues send 0 (or nothing) on status
+/// answers, which are not unique.
+pub fn exec_key(e: &Execution) -> Option<&str> {
+    e.exec_id.as_deref().filter(|x| !x.is_empty() && *x != "0")
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Inserted {
     New,
@@ -97,8 +113,10 @@ pub trait OrderStore: Send + Sync {
     /// Remembers that `cancel_id` is a cancel request for `orig_cl_ord_id`.
     async fn add_cancel(&self, cancel_id: &str, orig_cl_ord_id: &str) -> Result<(), StoreError>;
     /// Applies an execution report to the order it belongs to (by ClOrdID, a cancel's id, or
-    /// OrigClOrdID). Returns the order afterwards, or `None` if no order matches.
-    async fn apply(&self, e: &Execution) -> Result<Option<OrderRecord>, StoreError>;
+    /// OrigClOrdID). Returns the order afterwards, or `None` if no order matches. A report
+    /// whose ExecID ([`exec_key`]) the order already has is not applied again
+    /// ([`Applied::repeat`]).
+    async fn apply(&self, e: &Execution) -> Result<Option<Applied>, StoreError>;
     /// Sets a status directly (a venue reject without an execution report).
     async fn mark(
         &self,
@@ -121,6 +139,8 @@ struct Mem {
     orders: HashMap<String, OrderRecord>,
     by_client: HashMap<(String, String), String>,
     cancels: HashMap<String, String>,
+    /// (order, ExecID) of every report applied.
+    execs: std::collections::HashSet<(String, String)>,
 }
 
 impl Mem {
@@ -159,13 +179,18 @@ impl OrderStore for MemoryOrderStore {
         Ok(())
     }
 
-    async fn apply(&self, e: &Execution) -> Result<Option<OrderRecord>, StoreError> {
+    async fn apply(&self, e: &Execution) -> Result<Option<Applied>, StoreError> {
         let mut m = self.m.lock().unwrap();
         let id = m.resolve(&e.cl_ord_id).or_else(|| e.orig_cl_ord_id.as_deref().and_then(|o| m.resolve(o)));
         let Some(id) = id else { return Ok(None) };
+        if let Some(x) = exec_key(e)
+            && !m.execs.insert((id.clone(), x.to_string()))
+        {
+            return Ok(Some(Applied { record: m.orders[&id].clone(), repeat: true }));
+        }
         let rec = m.orders.get_mut(&id).unwrap();
         rec.apply(e);
-        Ok(Some(rec.clone()))
+        Ok(Some(Applied { record: rec.clone(), repeat: false }))
     }
 
     async fn mark(&self, id: &str, status: OrderStatus, text: Option<&str>) -> Result<Option<OrderRecord>, StoreError> {
@@ -273,22 +298,32 @@ pub mod conformance {
             Inserted::New
         );
 
-        let after = s.apply(&exec(&id("A"), None, OrderStatus::New, 0)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("A"), None, OrderStatus::New, 0)).await.unwrap().unwrap().record;
         assert_eq!((after.status, after.venue_order_id.as_deref()), (OrderStatus::New, Some("V-1")));
-        let after = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap().record;
         assert_eq!((after.status, after.cum_qty), (OrderStatus::PartiallyFilled, Decimal::new(4, 4)));
         assert_eq!(after.avg_px, Some(Decimal::new(300005, 1)), "decimals survive the round trip");
         // A late report with less filled must not move state backwards.
-        let after = s.apply(&exec(&id("A"), None, OrderStatus::New, 0)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("A"), None, OrderStatus::New, 0)).await.unwrap().unwrap().record;
         assert_eq!(after.status, OrderStatus::PartiallyFilled);
+
+        // The same report again (a replay after a failover): not applied, flagged.
+        let again = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap();
+        assert!(again.repeat, "a report with an ExecID the order has is a repeat");
+        assert_eq!((again.record.status, again.record.cum_qty), (OrderStatus::PartiallyFilled, Decimal::new(4, 4)));
+        // ExecID 0 (status answers) is never a repeat.
+        let mut status = exec(&id("A"), None, OrderStatus::PartiallyFilled, 4);
+        status.exec_id = Some("0".into());
+        assert!(!s.apply(&status).await.unwrap().unwrap().repeat);
+        assert!(!s.apply(&status).await.unwrap().unwrap().repeat);
 
         assert_eq!(s.open(&venue).await.unwrap().len(), 2);
         // Cancel: the report carries the cancel's id and the original id.
         s.add_cancel(&id("X"), &id("A")).await.unwrap();
         assert_eq!(s.by_cl_ord_id(&id("X")).await.unwrap().unwrap().order.cl_ord_id, id("A"));
-        let after = s.apply(&exec(&id("X"), Some(&id("A")), OrderStatus::Canceled, 4)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("X"), Some(&id("A")), OrderStatus::Canceled, 4)).await.unwrap().unwrap().record;
         assert_eq!(after.status, OrderStatus::Canceled);
-        let after = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("A"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap().unwrap().record;
         assert_eq!(after.status, OrderStatus::Canceled, "final stays final");
         // A final report with CumQty 0 after a partial fill still ends the order, and the
         // filled quantity stays.
@@ -297,7 +332,7 @@ pub mod conformance {
             Inserted::New
         );
         s.apply(&exec(&id("P"), None, OrderStatus::PartiallyFilled, 4)).await.unwrap();
-        let after = s.apply(&exec(&id("P"), None, OrderStatus::Expired, 0)).await.unwrap().unwrap();
+        let after = s.apply(&exec(&id("P"), None, OrderStatus::Expired, 0)).await.unwrap().unwrap().record;
         assert_eq!((after.status, after.cum_qty), (OrderStatus::Expired, Decimal::new(4, 4)));
         assert_eq!(s.open(&venue).await.unwrap().len(), 1);
 

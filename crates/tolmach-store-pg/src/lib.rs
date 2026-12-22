@@ -3,7 +3,9 @@
 //!
 //! Tables (created on connect, under an advisory lock so replicas starting together do not
 //! race): `tolmach_order` (one row per order), `tolmach_cancel` (cancel request id → order) and
-//! `tolmach_execution` (every execution report, as received, for audit).
+//! `tolmach_execution` (every execution report applied to an order, as received, for audit).
+//! A report with an ExecID the order already has (a venue's replay after a failover or a
+//! reconnect) is a repeat: it changes nothing and is not stored again.
 //!
 //! TLS: [`PgOrderStore::connect_tls`] verifies the server against a given CA (CloudNativePG
 //! keeps it in the `<cluster>-ca` secret) or the public web roots; add `sslmode=require` to the
@@ -15,7 +17,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_postgres::{NoTls, Row};
-use tolmach_engine::store::{Inserted, OrderRecord, OrderStore, StoreError};
+use tolmach_engine::store::{Applied, Inserted, OrderRecord, OrderStore, StoreError, exec_key};
 use tolmach_model::order::{Execution, NewOrder, OrderStatus};
 use tolmach_model::{Symbol, VenueId};
 
@@ -229,7 +231,7 @@ impl OrderStore for PgOrderStore {
         Ok(())
     }
 
-    async fn apply(&self, e: &Execution) -> Result<Option<OrderRecord>, StoreError> {
+    async fn apply(&self, e: &Execution) -> Result<Option<Applied>, StoreError> {
         let mut c = self.pool.get().await.map_err(err)?;
         let tx = c.transaction().await.map_err(err)?;
         let mut id = Self::resolve(&tx, &e.cl_ord_id).await?;
@@ -239,7 +241,21 @@ impl OrderStore for PgOrderStore {
             id = Self::resolve(&tx, orig).await?;
         }
         let Some(id) = id else { return Ok(None) };
+        // The order's row lock orders appliers of one order: the check below cannot race.
         let mut rec = Self::load_for_update(&tx, &id).await?;
+        if let Some(x) = exec_key(e) {
+            let seen = tx
+                .query_opt(
+                    "SELECT 1 FROM tolmach_execution WHERE cl_ord_id = $1 AND payload->>'exec_id' = $2 LIMIT 1",
+                    &[&id, &x],
+                )
+                .await
+                .map_err(err)?;
+            if seen.is_some() {
+                tx.commit().await.map_err(err)?;
+                return Ok(Some(Applied { record: rec, repeat: true }));
+            }
+        }
         if rec.apply(e) {
             Self::save(&tx, &rec).await?;
         }
@@ -251,7 +267,7 @@ impl OrderStore for PgOrderStore {
         .await
         .map_err(err)?;
         tx.commit().await.map_err(err)?;
-        Ok(Some(rec))
+        Ok(Some(Applied { record: rec, repeat: false }))
     }
 
     async fn mark(&self, id: &str, status: OrderStatus, text: Option<&str>) -> Result<Option<OrderRecord>, StoreError> {
@@ -368,5 +384,102 @@ mod tests {
         assert!(PgOrderStore::connect_tls(&dsn, None).await.is_err(), "unknown CA must be refused");
         // And a plain client must be refused by sslmode=require.
         assert!(PgOrderStore::connect(&dsn).await.is_err(), "no TLS with sslmode=require must fail");
+    }
+
+    /// A venue replays an execution report after a failover (same ExecID), and the new
+    /// leader's router gets it again. Two routers share the store, as two replicas share the
+    /// database: the client must get the fill once. Runs against `TOLMACH_TEST_PG_DSN`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_fill_is_published_once() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{broadcast, mpsc, watch};
+        use tolmach_engine::{OrderRouter, Placed, ReplicaRole, SessionStatus};
+        use tolmach_model::order::{OrdType, OrderEvent, Side, TimeInForce};
+
+        let Ok(dsn) = std::env::var("TOLMACH_TEST_PG_DSN") else {
+            eprintln!("TOLMACH_TEST_PG_DSN not set: skipping the replayed fill test");
+            return;
+        };
+        let store: Arc<dyn OrderStore> = Arc::new(PgOrderStore::connect(&dsn).await.expect("connect"));
+        let owner = format!(
+            "r{}-alice",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let ready = SessionStatus {
+            session: "test-oe".into(),
+            venue: "test".into(),
+            role: ReplicaRole::Leader,
+            state: "ready".into(),
+            leader: None,
+            leader_address: None,
+            last_error: None,
+            next_in: 0,
+            next_out: 0,
+            ready_since: None,
+            quotes: 0,
+        };
+        let mut routers = Vec::new();
+        let mut events = Vec::new();
+        let mut keep = Vec::new();
+        for node in ["a", "b"] {
+            let router = OrderRouter::new(store.clone(), node);
+            let (tx, rx) = mpsc::channel(16);
+            let (etx, _) = broadcast::channel(16);
+            let (stx, srx) = watch::channel(ready.clone());
+            router.attach("test", tx, etx.subscribe(), srx, None);
+            keep.push((rx, stx));
+            routers.push(router);
+            events.push(etx);
+        }
+        let mut subs = [routers[0].subscribe(), routers[1].subscribe()];
+        let order = NewOrder {
+            venue: VenueId::new("test"),
+            cl_ord_id: String::new(),
+            symbol: Symbol::new("EUR/USD"),
+            side: Side::Buy,
+            qty: Decimal::new(1000, 0),
+            ord_type: OrdType::Market,
+            price: None,
+            tif: TimeInForce::Ioc,
+            account: None,
+        };
+        let Placed::Sent { cl_ord_id } = routers[0].place(&owner, "c1", order).await.unwrap() else { panic!() };
+        let fill = Execution {
+            venue: VenueId::new("test"),
+            cl_ord_id: cl_ord_id.clone(),
+            orig_cl_ord_id: None,
+            order_id: Some("OID-1".into()),
+            exec_id: Some("EXEC-7".into()),
+            status: OrderStatus::Filled,
+            symbol: None,
+            side: None,
+            last_qty: Some(Decimal::new(1000, 0)),
+            last_px: Some(Decimal::new(11, 1)),
+            cum_qty: Some(Decimal::new(1000, 0)),
+            leaves_qty: Some(Decimal::ZERO),
+            avg_px: Some(Decimal::new(11, 1)),
+            text: None,
+            transact_time: None,
+            settl_date: None,
+            trade_date: None,
+        };
+        // a's session delivers the fill; after the failover b's session gets the replay.
+        events[0].send(OrderEvent::Execution(fill.clone())).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        events[1].send(OrderEvent::Execution(fill)).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut published = Vec::new();
+        for rx in subs.iter_mut() {
+            while let Ok(u) = rx.try_recv() {
+                let v: serde_json::Value = serde_json::from_slice(&u.json).unwrap();
+                if v["type"] == "execution" && u.owner == owner {
+                    published.push(v["exec_id"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        let rec = store.by_client(&owner, "c1").await.unwrap().unwrap();
+        assert_eq!((rec.status, rec.cum_qty), (OrderStatus::Filled, Decimal::new(1000, 0)));
+        assert_eq!(published, ["EXEC-7"], "the client got the same fill {} times", published.len());
     }
 }
