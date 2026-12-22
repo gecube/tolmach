@@ -32,6 +32,11 @@
   0.2.4 recovery healed that only on venues that name the number they expect, and the
   successor asked for a resend of the whole new session. The leader now waits for the new
   epoch to be persisted before its first Logon in it.
+- **A standby's relayed feed is live only when the leader's is.** The relay marked the feed
+  live as soon as its WebSocket to the leader was up and ignored the leader's own status
+  messages, so while the leader's venue session was down (backoff, a closed schedule) clients
+  of the standby saw the feed live with quotes that did not move. The relay now mirrors the
+  leader's status for the session.
 - **Library.** Breaking for custom `OrderStore` implementations: `OrderStore::apply` returns
   `Option<Applied>` (`Applied { record, repeat }`) instead of `Option<OrderRecord>`, and must
   flag a report whose ExecID (`store::exec_key`) the order already has as a repeat without

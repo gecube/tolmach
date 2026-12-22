@@ -221,7 +221,9 @@ relay from the leader.
 * The client task writes every update that is already waiting and flushes once per burst:
   one syscall per burst under load, immediate flush when idle.
 * Standby replicas subscribe to the leader like any client and republish, keeping the
-  leader's decode timestamp so clients measure the real path.
+  leader's decode timestamp so clients measure the real path. A standby's feed is live when
+  the leader's own feed is (it mirrors the leader's status messages), not merely when its
+  WebSocket to the leader is up.
 
 ## Testing
 
