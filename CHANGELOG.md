@@ -9,6 +9,15 @@
   driver with no session, and if the replica stayed a standby they were never sent and never
   refused. The status now says follower as soon as the term ends, and commands left in the
   channel when a connection or a term ends are refused ("session not ready").
+- **An order sent right after Logon is no longer skipped by the venue.** On a venue that keeps
+  sequence numbers across Logons, when ours were ahead of what it expected (after every
+  failover, or a reconnect that lost a message in flight) the venue answered our Logon and
+  asked for a resend one message later. Without a settle window the session was ready at the
+  venue's Logon, so an order or status request sent in between got a number inside our GapFill
+  and the venue skipped it: acked, never booked, never rejected. Such a session now sends a
+  TestRequest when it is logged on and becomes ready on the venue's next message (or after one
+  heartbeat interval). Sessions that reset on Logon (LMAX, Binance, Deribit by default) are
+  unchanged.
 
 ## 0.4.1 — 2026-12-22
 

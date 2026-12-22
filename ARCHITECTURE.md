@@ -54,7 +54,12 @@ Behaviour worth knowing:
   inbound gap outstanding, and the peer has spoken since Logon (or a configurable settle
   window passed). A venue that expects a lower MsgSeqNum from us asks for a resend right
   after its Logon; anything we sent before answering would fall inside our own GapFill and
-  be silently ignored by the venue. With the gate, subscriptions go out after the GapFill.
+  be silently ignored by the venue. With the gate, subscriptions and orders go out after the
+  GapFill. Without a settle window, a session that keeps its numbers across Logons sends a
+  TestRequest as soon as it is logged on, so the peer speaks within one round trip (its
+  ResendRequest, or the Heartbeat answering the TestRequest); a peer that stays silent makes
+  it ready after one heartbeat interval. Sessions that reset on Logon have no such resend
+  and are ready at the peer's Logon.
 * **Resend policy.** Answers ResendRequest with one SequenceReset-GapFill for the whole
   range; application messages are never replayed (a stale order must not reach a venue
   twice). If the range covered application messages, the session reports them in
