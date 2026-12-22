@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-22
 
 - **A replica that loses its lease stops taking orders at once.** When a leader term ended
   (the fence ran out, the lease went to another replica) the status still said leader and
