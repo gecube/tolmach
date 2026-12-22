@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-22
 
 - **A standby follows a new leader at once.** When the leader went away during a rollout, a
   standby could dial it once more (the lease still named it) and wait out the 10 s connect
