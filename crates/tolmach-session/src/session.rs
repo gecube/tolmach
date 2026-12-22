@@ -798,6 +798,9 @@ impl Session {
         self.out.push(Output::Send { bytes, seq, msg_type: msg.msg_type });
     }
 
+    /// The engine sorts `reason` into a metrics label by its wording (`logout: …`, `logon
+    /// rejected…`, `… timeout`, `did not answer`, `not answered`): keep those words when
+    /// changing a text.
     fn disconnect(&mut self, reason: &str) {
         if self.state == State::Disconnected {
             return;

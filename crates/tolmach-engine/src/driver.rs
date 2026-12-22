@@ -23,7 +23,7 @@ use tolmach_model::InstrumentKey;
 use tolmach_model::Symbol;
 use tolmach_model::md::MdEvent;
 use tolmach_model::order::{CancelOrder, NewOrder, OrderEvent};
-use tolmach_session::{Now, Output, SeqNums, Session, SessionEvent, State, expected_seq_num};
+use tolmach_session::{Now, Output, Schedule, SeqNums, Session, SessionEvent, State, expected_seq_num};
 use tolmach_venue::{
     MarketDataAdapter, OrderAdapter, Role as SessionRole, SessionParts, SessionSettings, Venue, VenueError,
 };
@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 
 use crate::coord::{CoordError, Coordinator, LeaseState};
 use crate::hub::{FeedStatus, Hub};
+use crate::metrics::SessionCounters;
 use crate::transport::{self, Endpoint};
 
 /// One configured session.
@@ -112,6 +113,10 @@ pub struct DriverHandle {
     pub order_events: broadcast::Sender<OrderEvent>,
     /// Venue time to decode time of quotes, in seconds (wire plus the venue's own delay).
     pub wire_latency: Arc<crate::metrics::Histogram>,
+    /// Logons, disconnects, rejects and resets of this session on this replica.
+    pub counters: Arc<SessionCounters>,
+    /// When the venue holds this session open.
+    pub schedule: Schedule,
 }
 
 pub struct SessionDriver {
@@ -126,6 +131,7 @@ pub struct SessionDriver {
     opts: DriverOptions,
     base: Instant,
     wire_latency: Arc<crate::metrics::Histogram>,
+    counters: Arc<SessionCounters>,
 }
 
 /// Lease deadline as milliseconds since `base`; writes to the venue stop after it.
@@ -157,9 +163,24 @@ struct Shared {
 }
 
 enum ConnEnd {
-    Disconnected(String),
+    /// The reason label (one of [`crate::metrics::DISCONNECT_REASONS`]) and the detail.
+    Disconnected(&'static str, String),
     LeaseLost,
     Shutdown,
+}
+
+/// Sorts the reason a [`Session`] gives for breaking off into a reason label. The texts are
+/// the session's own (`Session::disconnect`); an unknown one counts as a protocol error.
+fn session_disconnect_reason(text: &str) -> &'static str {
+    if text.starts_with("logout:") {
+        "logout"
+    } else if text.starts_with("logon rejected") {
+        "logon_rejected"
+    } else if text.ends_with("timeout") || text.contains("did not answer") || text.contains("not answered") {
+        "timeout"
+    } else {
+        "protocol"
+    }
 }
 
 impl SessionDriver {
@@ -207,11 +228,14 @@ impl SessionDriver {
         };
         let order_events = broadcast::channel(4096).0;
         let wire_latency = Arc::new(crate::metrics::Histogram::default());
+        let counters = Arc::new(SessionCounters::default());
         let handle = DriverHandle {
             status: status_rx,
             orders: orders_tx,
             order_events: order_events.clone(),
             wire_latency: wire_latency.clone(),
+            counters: counters.clone(),
+            schedule: parts.schedule.clone(),
         };
         Ok((
             Self {
@@ -226,6 +250,7 @@ impl SessionDriver {
                 opts,
                 base: Instant::now(),
                 wire_latency,
+                counters,
             },
             handle,
         ))
@@ -382,6 +407,7 @@ impl SessionDriver {
                 let mut s = shared.lock().unwrap();
                 if s.epoch != epoch_now {
                     info!(session = %lease, "schedule epoch changed: sequence numbers restart at 1");
+                    self.counters.seq_resets.fetch_add(1, Ordering::Relaxed);
                     s.epoch = epoch_now;
                     s.seq = SeqNums::default();
                     early.notify_one();
@@ -396,19 +422,27 @@ impl SessionDriver {
             self.set_state("connecting", None);
             let res = transport::connect(&self.spec.endpoint, self.opts.connect_timeout).await;
             let end = match res {
-                Err(e) => ConnEnd::Disconnected(format!(
-                    "connect {}:{}: {e}",
-                    self.spec.endpoint.host, self.spec.endpoint.port
-                )),
+                Err(e) => ConnEnd::Disconnected(
+                    "connect",
+                    format!("connect {}:{}: {e}", self.spec.endpoint.host, self.spec.endpoint.port),
+                ),
                 Ok(stream) => {
                     self.run_connection(stream, &shared, &fence, &lost_notify, &lost, &early, &mut ceiling_rx, shutdown)
                         .await
                 }
             };
             match end {
-                ConnEnd::Shutdown | ConnEnd::LeaseLost => break,
-                ConnEnd::Disconnected(reason) => {
-                    warn!(session = %lease, %reason, "session ended");
+                ConnEnd::Shutdown => {
+                    self.counters.disconnected("shutdown");
+                    break;
+                }
+                ConnEnd::LeaseLost => {
+                    self.counters.disconnected("lease");
+                    break;
+                }
+                ConnEnd::Disconnected(kind, reason) => {
+                    self.counters.disconnected(kind);
+                    warn!(session = %lease, %reason, kind, "session ended");
                     self.feed_status(false, "leader");
                     let was_ready = self.status.borrow().ready_since.is_some();
                     self.set_state("backoff", Some(reason));
@@ -524,8 +558,8 @@ impl SessionDriver {
                 biased;
                 r = rd.read_buf(decoder.buffer_mut()) => {
                     match r {
-                        Ok(0) => break ConnEnd::Disconnected("connection closed by venue".into()),
-                        Err(e) => break ConnEnd::Disconnected(format!("read: {e}")),
+                        Ok(0) => break ConnEnd::Disconnected("connection", "connection closed by venue".into()),
+                        Err(e) => break ConnEnd::Disconnected("connection", format!("read: {e}")),
                         Ok(_) => loop {
                             match decoder.next_message() {
                                 Ok(Some(msg)) => out.extend(session.on_message(msg, Now::system())),
@@ -557,7 +591,7 @@ impl SessionDriver {
                     if !sched.is_open(now) || epoch_moved {
                         out.extend(session.logout(Some("end of session"), Now::system()));
                         let _ = self.handle(std::mem::take(&mut out), &mut session, &mut md, &mut oe, &mut wr, fence, early).await;
-                        break ConnEnd::Disconnected("schedule: venue session ended".into());
+                        break ConnEnd::Disconnected("schedule", "schedule: venue session ended".into());
                     }
                 }
                 Ok(()) = ceiling_rx.changed() => {
@@ -630,7 +664,7 @@ impl SessionDriver {
                     }
                     debug!(session = %self.spec.name, %msg_type, seq, "send");
                     if let Err(e) = wr.write_all(&bytes).await {
-                        return Some(ConnEnd::Disconnected(format!("write: {e}")));
+                        return Some(ConnEnd::Disconnected("connection", format!("write: {e}")));
                     }
                     wrote = true;
                 }
@@ -648,6 +682,7 @@ impl SessionDriver {
                                 }
                                 MdEvent::Rejected { req_id, symbol, reason } => {
                                     warn!(session = %self.spec.name, %req_id, ?symbol, %reason, "subscription rejected");
+                                    self.counters.subscription_rejects.fetch_add(1, Ordering::Relaxed);
                                     self.status.send_modify(|s| {
                                         s.last_error = Some(format!(
                                             "subscription {} rejected: {reason}",
@@ -665,6 +700,7 @@ impl SessionDriver {
                     }
                 }
                 Output::Event(e) => {
+                    self.count(&e);
                     match &e {
                         SessionEvent::Ready => {
                             info!(session = %self.spec.name, "ready");
@@ -710,17 +746,30 @@ impl SessionDriver {
                     if let Some(md) = md.as_mut() {
                         md.reset();
                     }
-                    return Some(ConnEnd::Disconnected(reason));
+                    return Some(ConnEnd::Disconnected(session_disconnect_reason(&reason), reason));
                 }
             }
         }
         if wrote && let Err(e) = wr.flush().await {
-            return Some(ConnEnd::Disconnected(format!("flush: {e}")));
+            return Some(ConnEnd::Disconnected("connection", format!("flush: {e}")));
         }
         if session.state() == State::Disconnected {
-            return Some(ConnEnd::Disconnected("session closed".into()));
+            return Some(ConnEnd::Disconnected("protocol", "session closed".into()));
         }
         None
+    }
+
+    fn count(&self, e: &SessionEvent) {
+        let c = &self.counters;
+        let n = match e {
+            SessionEvent::LoggedOn { .. } => &c.logons,
+            SessionEvent::LogonRejected { .. } => &c.logon_rejects,
+            SessionEvent::SeqTooLow { .. } => &c.seq_too_low,
+            SessionEvent::SessionReject { .. } => &c.rejects,
+            SessionEvent::GapDetected { .. } | SessionEvent::GapAccepted { .. } => &c.gaps,
+            _ => return,
+        };
+        n.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -838,4 +887,28 @@ pub fn subscription_preview(
     symbols: &[Symbol],
 ) -> Result<Vec<OutMsg>, VenueError> {
     venue.market_data(settings)?.subscribe(symbols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_disconnect_reason;
+
+    #[test]
+    fn session_texts_sort_into_reasons() {
+        // The texts `Session::disconnect` gives.
+        for (text, reason) in [
+            ("logout: end of day", "logout"),
+            ("logout: ", "logout"),
+            ("logon rejected: MsgSeqNum too low, expecting 4321 but received 1", "logon_rejected"),
+            ("logon timeout", "timeout"),
+            ("logout timeout", "timeout"),
+            ("peer did not answer TestRequest", "timeout"),
+            ("ResendRequest not answered", "timeout"),
+            ("CompID problem", "protocol"),
+            ("MsgSeqNum too low, expecting 9 but received 3", "protocol"),
+            ("expected Logon, got 35=0", "protocol"),
+        ] {
+            assert_eq!(session_disconnect_reason(text), reason, "{text}");
+        }
+    }
 }

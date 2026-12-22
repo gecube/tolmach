@@ -1,5 +1,5 @@
-//! A lock-free histogram rendered in the Prometheus text format, so the gateway exports
-//! latency distributions without a metrics dependency.
+//! Metrics without a metrics dependency: a lock-free histogram rendered in the Prometheus text
+//! format, and the counters of a venue session's life.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +63,55 @@ impl Histogram {
     }
 }
 
+/// Why a connection to the venue ended, as the `reason` label of
+/// `tolmach_session_disconnects_total`:
+///
+/// * `connect`: the TCP or TLS connection could not be opened;
+/// * `connection`: the venue closed it, or a read or write failed;
+/// * `schedule`: the venue's session ended by its schedule (a daily break, the weekly close);
+/// * `logout`: the venue logged us out;
+/// * `logon_rejected`: the venue refused our Logon;
+/// * `timeout`: the venue did not answer a Logon, Logout, TestRequest or ResendRequest in time;
+/// * `protocol`: the session broke off for any other protocol error;
+/// * `lease`: this replica lost or handed over the lease;
+/// * `shutdown`: the gateway is stopping.
+pub const DISCONNECT_REASONS: [&str; 9] =
+    ["connect", "connection", "schedule", "logout", "logon_rejected", "timeout", "protocol", "lease", "shutdown"];
+
+/// Events in the life of one venue session, counted while this replica runs it.
+#[derive(Debug, Default)]
+pub struct SessionCounters {
+    /// Logons the venue accepted.
+    pub logons: AtomicU64,
+    /// Logons the venue refused.
+    pub logon_rejects: AtomicU64,
+    /// Messages from the venue with a MsgSeqNum below the one expected.
+    pub seq_too_low: AtomicU64,
+    /// Session-level Rejects (35=3) from the venue.
+    pub rejects: AtomicU64,
+    /// Inbound sequence gaps (we asked for a resend, or jumped where the venue allows it).
+    pub gaps: AtomicU64,
+    /// Sequence numbers restarted at 1 because the schedule began a new FIX session.
+    pub seq_resets: AtomicU64,
+    /// Market data subscriptions the venue rejected.
+    pub subscription_rejects: AtomicU64,
+    disconnects: [AtomicU64; DISCONNECT_REASONS.len()],
+}
+
+impl SessionCounters {
+    /// Counts one ended connection; `reason` is one of [`DISCONNECT_REASONS`].
+    pub fn disconnected(&self, reason: &str) {
+        let at = |r: &str| DISCONNECT_REASONS.iter().position(|x| *x == r);
+        let i = at(reason).or_else(|| at("protocol")).expect("protocol is a listed reason");
+        self.disconnects[i].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ended connections per reason, every reason listed (zeros included).
+    pub fn disconnects(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        DISCONNECT_REASONS.iter().zip(&self.disconnects).map(|(r, c)| (*r, c.load(Ordering::Relaxed)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +131,20 @@ mod tests {
         assert!(s.contains("x_seconds_bucket{session=\"a\",le=\"0.005\"} 4"));
         assert!(s.contains("x_seconds_bucket{session=\"a\",le=\"+Inf\"} 5"));
         assert!(s.contains("x_seconds_count{session=\"a\"} 5"));
+    }
+
+    #[test]
+    fn disconnects_by_reason() {
+        let c = SessionCounters::default();
+        c.disconnected("schedule");
+        c.disconnected("schedule");
+        c.disconnected("logout");
+        c.disconnected("no such reason"); // counted, as a protocol error
+        let d: Vec<_> = c.disconnects().collect();
+        assert_eq!(d.len(), DISCONNECT_REASONS.len());
+        assert!(d.contains(&("schedule", 2)));
+        assert!(d.contains(&("logout", 1)));
+        assert!(d.contains(&("protocol", 1)));
+        assert!(d.contains(&("connect", 0)));
     }
 }

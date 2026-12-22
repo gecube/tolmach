@@ -21,8 +21,9 @@
 //! Each update is pushed the moment it is decoded: no polling, no batching timer. A client
 //! that cannot keep up skips to the newest quote per instrument instead of slowing others.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -54,6 +55,47 @@ pub struct Metrics {
     pub ws_auth_failures: AtomicU64,
     /// Connections closed because their token was removed or its rights changed.
     pub ws_revoked: AtomicU64,
+    /// WebSocket connections per token name. Few tokens, and touched only on connect and
+    /// disconnect, so a lock is fine.
+    pub clients: Mutex<BTreeMap<String, ClientCounts>>,
+}
+
+/// One token's WebSocket connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientCounts {
+    /// Open now.
+    pub open: i64,
+    pub connects: u64,
+    pub disconnects: u64,
+}
+
+impl Metrics {
+    fn client_connected(&self, token: &str) {
+        self.ws_clients.fetch_add(1, Ordering::Relaxed);
+        let mut c = self.clients.lock().unwrap();
+        let e = c.entry(token.to_string()).or_default();
+        e.open += 1;
+        e.connects += 1;
+    }
+
+    fn client_disconnected(&self, token: &str) {
+        self.ws_clients.fetch_sub(1, Ordering::Relaxed);
+        let mut c = self.clients.lock().unwrap();
+        let e = c.entry(token.to_string()).or_default();
+        e.open -= 1;
+        e.disconnects += 1;
+    }
+}
+
+/// What `/metrics` reports for one configured session besides its status.
+pub struct SessionMetrics {
+    pub session: String,
+    pub venue: String,
+    /// Venue → gateway latency of quotes.
+    pub wire_latency: Arc<tolmach_engine::metrics::Histogram>,
+    pub counters: Arc<tolmach_engine::metrics::SessionCounters>,
+    /// When the venue holds the session open: `tolmach_session_scheduled`.
+    pub schedule: tolmach_session::Schedule,
 }
 
 pub struct AppState {
@@ -64,8 +106,8 @@ pub struct AppState {
     pub identity: String,
     pub auth: Arc<LiveAuth>,
     pub orders: Arc<OrderRouter>,
-    /// Per session: (session, venue, venue → gateway latency).
-    pub wire_latency: Vec<(String, String, Arc<tolmach_engine::metrics::Histogram>)>,
+    /// Per configured session, in the order of `sessions`.
+    pub session_metrics: Vec<SessionMetrics>,
     /// Gateway decode → WebSocket write, sampled at the first message of each burst.
     pub fanout_latency: tolmach_engine::metrics::Histogram,
 }
@@ -140,80 +182,248 @@ async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
     .into_response()
 }
 
-async fn metrics(State(st): State<Arc<AppState>>) -> Response {
+/// A label value, escaped for the Prometheus text format.
+fn esc(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+/// Writes one metric family: HELP and TYPE, then every sample (`a="b",c="d"`, value), so the
+/// samples of a family stay together as the text format requires.
+fn family<V: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    samples: impl IntoIterator<Item = (String, V)>,
+) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    for (labels, v) in samples {
+        if labels.is_empty() {
+            let _ = writeln!(out, "{name} {v}");
+        } else {
+            let _ = writeln!(out, "{name}{{{labels}}} {v}");
+        }
+    }
+}
+
+fn one<V: std::fmt::Display>(v: V) -> [(String, V); 1] {
+    [(String::new(), v)]
+}
+
+pub(crate) fn render_metrics(st: &AppState, now: chrono::DateTime<chrono::Utc>) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let m = &st.metrics;
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_quotes_published_total counter\ntolmach_quotes_published_total {}",
-        st.hub.published_total()
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    family(
+        &mut s,
+        "tolmach_build_info",
+        "gauge",
+        "The running tolmach version.",
+        [(format!("version=\"{}\"", env!("CARGO_PKG_VERSION")), 1)],
     );
-    let _ = writeln!(s, "# TYPE tolmach_ws_clients gauge\ntolmach_ws_clients {}", m.ws_clients.load(Ordering::Relaxed));
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_ws_messages_total counter\ntolmach_ws_messages_total {}",
-        m.ws_messages.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_quotes_published_total",
+        "counter",
+        "Quotes published to the hub.",
+        one(st.hub.published_total()),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_ws_conflated_total counter\ntolmach_ws_conflated_total {}",
-        m.ws_conflated.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_ws_clients",
+        "gauge",
+        "WebSocket connections open now.",
+        one(m.ws_clients.load(Ordering::Relaxed)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_auth_failures_total counter\ntolmach_auth_failures_total {}",
-        m.ws_auth_failures.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_ws_messages_total",
+        "counter",
+        "Quote messages written to WebSocket clients.",
+        one(load(&m.ws_messages)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_ws_revoked_total counter\ntolmach_ws_revoked_total {}",
-        m.ws_revoked.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_ws_conflated_total",
+        "counter",
+        "Quotes a slow client skipped (it got the newest instead).",
+        one(load(&m.ws_conflated)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_auth_reloads_total counter\ntolmach_auth_reloads_total {}",
-        st.auth.reloads.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_auth_failures_total",
+        "counter",
+        "Requests refused for a missing or unknown token.",
+        one(load(&m.ws_auth_failures)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_auth_reload_failures_total counter\ntolmach_auth_reload_failures_total {}",
-        st.auth.reload_failures.load(Ordering::Relaxed)
+    family(
+        &mut s,
+        "tolmach_ws_revoked_total",
+        "counter",
+        "Connections closed because their token was removed or its rights changed.",
+        one(load(&m.ws_revoked)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_auth_in_sync gauge\ntolmach_auth_in_sync {}",
-        u8::from(st.auth.in_sync.load(Ordering::Relaxed))
+    family(
+        &mut s,
+        "tolmach_auth_reloads_total",
+        "counter",
+        "Token changes applied without a restart.",
+        one(load(&st.auth.reloads)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_orders_unknown_executions_total counter\ntolmach_orders_unknown_executions_total {}",
-        st.orders.unknown_executions()
+    family(
+        &mut s,
+        "tolmach_auth_reload_failures_total",
+        "counter",
+        "Token changes refused (the previous tokens stay).",
+        one(load(&st.auth.reload_failures)),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_orders_in_doubt_total counter\ntolmach_orders_in_doubt_total {}",
-        st.orders.in_doubt()
+    family(
+        &mut s,
+        "tolmach_auth_in_sync",
+        "gauge",
+        "1 when the tokens in force are the ones on disk.",
+        one(u8::from(st.auth.in_sync.load(Ordering::Relaxed))),
     );
-    let _ = writeln!(
-        s,
-        "# TYPE tolmach_session_ready gauge\n# TYPE tolmach_session_leader gauge\n# TYPE tolmach_session_quotes_total counter"
+    family(
+        &mut s,
+        "tolmach_orders_unknown_executions_total",
+        "counter",
+        "Execution reports for orders this gateway does not know.",
+        one(st.orders.unknown_executions()),
     );
+    family(
+        &mut s,
+        "tolmach_orders_in_doubt_total",
+        "counter",
+        "Orders or cancels the venue did not answer in time.",
+        one(st.orders.in_doubt()),
+    );
+
+    // Per WebSocket client, by token name.
+    let clients: Vec<(String, ClientCounts)> =
+        m.clients.lock().unwrap().iter().map(|(k, v)| (format!("token=\"{}\"", esc(k)), *v)).collect();
+    family(
+        &mut s,
+        "tolmach_ws_client_connections",
+        "gauge",
+        "WebSocket connections open now, per token.",
+        clients.iter().map(|(l, c)| (l.clone(), c.open)),
+    );
+    family(
+        &mut s,
+        "tolmach_ws_client_connects_total",
+        "counter",
+        "WebSocket connections opened, per token.",
+        clients.iter().map(|(l, c)| (l.clone(), c.connects)),
+    );
+    family(
+        &mut s,
+        "tolmach_ws_client_disconnects_total",
+        "counter",
+        "WebSocket connections closed, per token.",
+        clients.iter().map(|(l, c)| (l.clone(), c.disconnects)),
+    );
+
+    // Per venue session.
+    let statuses: Vec<SessionStatus> = st.sessions.iter().map(|r| r.borrow().clone()).collect();
+    let sl = |session: &str, venue: &str| format!("session=\"{}\",venue=\"{}\"", esc(session), esc(venue));
+    family(
+        &mut s,
+        "tolmach_session_ready",
+        "gauge",
+        "1 while this replica's session is logged on and ready.",
+        statuses.iter().map(|x| (sl(&x.session, &x.venue), u8::from(x.state == "ready"))),
+    );
+    family(
+        &mut s,
+        "tolmach_session_leader",
+        "gauge",
+        "1 while this replica holds the session's lease.",
+        statuses.iter().map(|x| (sl(&x.session, &x.venue), u8::from(x.role == tolmach_engine::ReplicaRole::Leader))),
+    );
+    family(
+        &mut s,
+        "tolmach_session_quotes_total",
+        "counter",
+        "Quotes this replica's session decoded.",
+        statuses.iter().map(|x| (sl(&x.session, &x.venue), x.quotes)),
+    );
+    let sm = &st.session_metrics;
+    family(
+        &mut s,
+        "tolmach_session_scheduled",
+        "gauge",
+        "1 while the venue's schedule holds the session open (0 in a daily break or the weekend).",
+        sm.iter().map(|x| (sl(&x.session, &x.venue), u8::from(x.schedule.is_open(now)))),
+    );
+    let counter =
+        |s: &mut String, name: &str, help: &str, f: fn(&tolmach_engine::metrics::SessionCounters) -> &AtomicU64| {
+            family(s, name, "counter", help, sm.iter().map(|x| (sl(&x.session, &x.venue), load(f(&x.counters)))));
+        };
+    counter(&mut s, "tolmach_session_logons_total", "Logons the venue accepted.", |c| &c.logons);
+    counter(&mut s, "tolmach_session_logon_rejects_total", "Logons the venue refused.", |c| &c.logon_rejects);
+    counter(
+        &mut s,
+        "tolmach_session_seq_too_low_total",
+        "Venue messages with a MsgSeqNum below the one expected.",
+        |c| &c.seq_too_low,
+    );
+    counter(&mut s, "tolmach_session_rejects_total", "Session-level Rejects (35=3) from the venue.", |c| &c.rejects);
+    counter(&mut s, "tolmach_session_gaps_total", "Inbound sequence gaps.", |c| &c.gaps);
+    counter(
+        &mut s,
+        "tolmach_session_seq_resets_total",
+        "Sequence numbers restarted at 1 because the schedule began a new FIX session.",
+        |c| &c.seq_resets,
+    );
+    counter(&mut s, "tolmach_subscription_rejects_total", "Market data subscriptions the venue rejected.", |c| {
+        &c.subscription_rejects
+    });
+    family(
+        &mut s,
+        "tolmach_session_disconnects_total",
+        "counter",
+        "Connections to the venue that ended, by reason: connect, connection, schedule, logout, logon_rejected, timeout, protocol, lease, shutdown.",
+        sm.iter().flat_map(|x| {
+            let l = sl(&x.session, &x.venue);
+            x.counters.disconnects().map(move |(r, n)| (format!("{l},reason=\"{r}\""), n))
+        }),
+    );
+
+    // Per instrument, as this replica's clients see it (a standby's come over the relay).
+    let instruments = st.hub.instrument_stats();
+    let il = |k: &InstrumentKey| format!("venue=\"{}\",symbol=\"{}\"", esc(k.venue.as_str()), esc(k.symbol.as_str()));
+    family(
+        &mut s,
+        "tolmach_instrument_quotes_total",
+        "counter",
+        "Quotes published per instrument.",
+        instruments.iter().map(|i| (il(&i.key), i.quotes)),
+    );
+    family(
+        &mut s,
+        "tolmach_instrument_last_quote_timestamp_seconds",
+        "gauge",
+        "When the instrument's latest quote was received (absent before the first).",
+        instruments.iter().filter_map(|i| i.last_recv.map(|t| (il(&i.key), t.timestamp_micros() as f64 / 1e6))),
+    );
+
+    let _ = writeln!(s, "# HELP tolmach_wire_latency_seconds Venue time to decode time of quotes.");
     let _ = writeln!(s, "# TYPE tolmach_wire_latency_seconds histogram");
-    for (session, venue, h) in &st.wire_latency {
-        h.render(&mut s, "tolmach_wire_latency_seconds", &format!("session=\"{session}\",venue=\"{venue}\""));
+    for x in sm {
+        x.wire_latency.render(&mut s, "tolmach_wire_latency_seconds", &sl(&x.session, &x.venue));
     }
+    let _ =
+        writeln!(s, "# HELP tolmach_fanout_latency_seconds Decode time to WebSocket write, first message of a burst.");
     let _ = writeln!(s, "# TYPE tolmach_fanout_latency_seconds histogram");
     st.fanout_latency.render(&mut s, "tolmach_fanout_latency_seconds", "");
-    for r in &st.sessions {
-        let x = r.borrow();
-        let l = format!("session=\"{}\",venue=\"{}\"", x.session, x.venue);
-        let _ = writeln!(s, "tolmach_session_ready{{{l}}} {}", u8::from(x.state == "ready"));
-        let _ =
-            writeln!(s, "tolmach_session_leader{{{l}}} {}", u8::from(x.role == tolmach_engine::ReplicaRole::Leader));
-        let _ = writeln!(s, "tolmach_session_quotes_total{{{l}}} {}", x.quotes);
-    }
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], s).into_response()
+    s
+}
+
+async fn metrics(State(st): State<Arc<AppState>>) -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], render_metrics(&st, chrono::Utc::now())).into_response()
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, headers: HeaderMap, State(st): State<Arc<AppState>>) -> Response {
@@ -468,7 +678,7 @@ async fn handle_op(
 type QuoteStreams = StreamMap<InstrumentKey, BroadcastStream<Arc<tolmach_engine::QuoteUpdate>>>;
 
 async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
-    st.metrics.ws_clients.fetch_add(1, Ordering::Relaxed);
+    st.metrics.client_connected(&p.name);
     let (mut tx, mut rx) = socket.split();
     let mut streams: QuoteStreams = StreamMap::new();
     let mut feeds = std::collections::HashSet::new();
@@ -581,5 +791,141 @@ async fn client(socket: WebSocket, st: Arc<AppState>, p: Arc<Principal>) {
             }
         }
     }
-    st.metrics.ws_clients.fetch_sub(1, Ordering::Relaxed);
+    st.metrics.client_disconnected(&p.name);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use tolmach_engine::metrics::{Histogram, SessionCounters};
+    use tolmach_model::md::{Level, Quote};
+
+    fn state() -> Arc<AppState> {
+        let status = SessionStatus {
+            session: "integral-md".into(),
+            venue: "integral".into(),
+            role: tolmach_engine::ReplicaRole::Leader,
+            state: "ready".into(),
+            leader: None,
+            leader_address: None,
+            last_error: None,
+            next_in: 0,
+            next_out: 0,
+            ready_since: None,
+            quotes: 3,
+        };
+        let counters = Arc::new(SessionCounters::default());
+        counters.logons.fetch_add(2, Ordering::Relaxed);
+        counters.seq_resets.fetch_add(1, Ordering::Relaxed);
+        counters.disconnected("schedule");
+        let hub = Hub::new(16);
+        hub.declare(InstrumentKey::new("integral", "USD/JPY"));
+        Arc::new(AppState {
+            hub,
+            sessions: vec![watch::channel(status).1],
+            metrics: Default::default(),
+            serving: true.into(),
+            identity: "test".into(),
+            auth: crate::auth::LiveAuth::load(&Default::default()).unwrap(),
+            orders: OrderRouter::new(Arc::new(tolmach_engine::MemoryOrderStore::new()), "test"),
+            session_metrics: vec![SessionMetrics {
+                session: "integral-md".into(),
+                venue: "integral".into(),
+                wire_latency: Arc::new(Histogram::default()),
+                counters,
+                schedule: tolmach_session::Schedule::fx_week(),
+            }],
+            fanout_latency: Default::default(),
+        })
+    }
+
+    fn sample<'a>(text: &'a str, series: &str) -> Option<&'a str> {
+        text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+    }
+
+    #[test]
+    fn session_instrument_and_client_metrics() {
+        let st = state();
+        let recv = Utc.with_ymd_and_hms(2026, 12, 21, 22, 0, 13).unwrap();
+        st.hub.publish(Quote {
+            key: InstrumentKey::new("integral", "EUR/USD"),
+            bid: Some(Level::new(Decimal::new(117, 2), None)),
+            ask: None,
+            bids: vec![],
+            asks: vec![],
+            tradable: true,
+            venue_time: None,
+            recv_time: recv,
+        });
+        st.metrics.client_connected("shilan-dev");
+        st.metrics.client_connected("shilan-dev");
+        st.metrics.client_disconnected("shilan-dev");
+
+        let monday = Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap();
+        let m = render_metrics(&st, monday);
+        let l = r#"{session="integral-md",venue="integral"}"#;
+        assert_eq!(sample(&m, &format!("tolmach_build_info{{version=\"{}\"}}", env!("CARGO_PKG_VERSION"))), Some("1"));
+        assert_eq!(sample(&m, &format!("tolmach_session_scheduled{l}")), Some("1"));
+        assert_eq!(sample(&m, &format!("tolmach_session_ready{l}")), Some("1"));
+        assert_eq!(sample(&m, &format!("tolmach_session_logons_total{l}")), Some("2"));
+        assert_eq!(sample(&m, &format!("tolmach_session_seq_resets_total{l}")), Some("1"));
+        assert_eq!(sample(&m, &format!("tolmach_session_seq_too_low_total{l}")), Some("0"));
+        assert_eq!(
+            sample(
+                &m,
+                r#"tolmach_session_disconnects_total{session="integral-md",venue="integral",reason="schedule"}"#
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            sample(&m, r#"tolmach_session_disconnects_total{session="integral-md",venue="integral",reason="logout"}"#),
+            Some("0")
+        );
+        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="integral",symbol="EUR/USD"}"#), Some("1"));
+        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="integral",symbol="USD/JPY"}"#), Some("0"));
+        assert_eq!(
+            sample(&m, r#"tolmach_instrument_last_quote_timestamp_seconds{venue="integral",symbol="EUR/USD"}"#),
+            Some(recv.timestamp().to_string().as_str())
+        );
+        assert!(!m.contains(r#"tolmach_instrument_last_quote_timestamp_seconds{venue="integral",symbol="USD/JPY"}"#));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_connections{token="shilan-dev"}"#), Some("1"));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_connects_total{token="shilan-dev"}"#), Some("2"));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_disconnects_total{token="shilan-dev"}"#), Some("1"));
+        assert_eq!(sample(&m, "tolmach_ws_clients"), Some("1"));
+
+        // Saturday: the FX week is closed, whatever the session is doing.
+        let saturday = Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        assert_eq!(sample(&render_metrics(&st, saturday), &format!("tolmach_session_scheduled{l}")), Some("0"));
+    }
+
+    #[test]
+    fn every_family_is_declared_once_and_kept_together() {
+        let m = render_metrics(&state(), Utc::now());
+        let mut seen = std::collections::HashSet::new();
+        let mut current = String::new();
+        for line in m.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let name = rest.split(' ').next().unwrap().to_string();
+                assert!(seen.insert(name.clone()), "{name} declared twice");
+                current = name;
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let series = line.split(['{', ' ']).next().unwrap();
+            let base = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|s| series.strip_suffix(s).filter(|b| *b == current))
+                .unwrap_or(series);
+            assert_eq!(base, current, "{line} sits under {current}");
+        }
+    }
+
+    #[test]
+    fn label_values_are_escaped() {
+        assert_eq!(esc(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(esc("a\nb"), r"a\nb");
+    }
 }

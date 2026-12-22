@@ -343,7 +343,7 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
     };
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut statuses = Vec::new();
-    let mut wire = Vec::new();
+    let mut session_metrics = Vec::new();
     let mut tasks = Vec::new();
     for s in cfg.sessions.iter().filter(|s| {
         if !s.enabled {
@@ -380,7 +380,13 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
             info!(session = %s.name, "hot-hot: this replica keeps its own session");
         }
         statuses.push(handle.status.clone());
-        wire.push((s.name.clone(), s.venue.clone(), handle.wire_latency.clone()));
+        session_metrics.push(ws::SessionMetrics {
+            session: s.name.clone(),
+            venue: s.venue.clone(),
+            wire_latency: handle.wire_latency.clone(),
+            counters: handle.counters.clone(),
+            schedule: handle.schedule.clone(),
+        });
         if let Some(tx) = handle.orders.clone() {
             let reconciler =
                 reg.get(&s.venue).and_then(|v| v.reconciler(&s.to_spec(&cfg.identity()).ok()?.settings).ok().flatten());
@@ -422,7 +428,7 @@ async fn serve(cfg: Config, reg: &Registry) -> Result<()> {
         identity: cfg.identity(),
         auth: authenticator,
         orders: router,
-        wire_latency: wire,
+        session_metrics,
         fanout_latency: Default::default(),
     });
     if auth::LiveAuth::reloadable(&cfg.auth) {

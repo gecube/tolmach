@@ -173,7 +173,7 @@ async fn each_token_sees_its_own_orders_and_only_what_see_orders_grants() {
         identity: "test".into(),
         auth: auth.clone(),
         orders: orders_router,
-        wire_latency: vec![],
+        session_metrics: vec![],
         fanout_latency: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

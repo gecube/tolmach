@@ -36,7 +36,7 @@ async fn main() {
         serving: true.into(),
         identity: "bench".into(),
         auth: tolmach_server::auth::LiveAuth::load(&Default::default()).unwrap(),
-        wire_latency: vec![],
+        session_metrics: vec![],
         fanout_latency: Default::default(),
         orders: tolmach_engine::OrderRouter::new(Arc::new(tolmach_engine::MemoryOrderStore::new()), "bench"),
     });

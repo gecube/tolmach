@@ -251,11 +251,65 @@ leader's quotes, so clients may connect to either replica.
 * **Hot-hot market data** where the venue allows concurrent sessions (Binance): every replica
   keeps its own session (`ha = "auto"` picks it), so losing a replica costs no gap at all.
 
-Metrics at `/metrics` include `tolmach_wire_latency_seconds` (venue time to decode, per
-session) and `tolmach_fanout_latency_seconds` (decode to WebSocket write) histograms.
-
 Manifests: [`deploy/kubernetes`](deploy/kubernetes) (with a throwaway Postgres for demos;
 use an operator such as CloudNativePG in production).
+
+## Metrics
+
+`/metrics` serves the Prometheus text format, without a token. Every replica reports its own
+view, so aggregate over replicas (`max by (session)`, `sum by (session)`). Session counters
+grow only on the replica that runs the session; instrument metrics on a standby describe what
+its clients get over the relay.
+
+| metric | type | labels | |
+|---|---|---|---|
+| `tolmach_build_info` | gauge | `version` | always 1 |
+| `tolmach_session_scheduled` | gauge | `session`, `venue` | 1 while the venue's schedule holds the session open, 0 in a daily break or the weekend |
+| `tolmach_session_ready` | gauge | `session`, `venue` | 1 while this replica's session is logged on and ready |
+| `tolmach_session_leader` | gauge | `session`, `venue` | 1 while this replica holds the lease |
+| `tolmach_session_quotes_total` | counter | `session`, `venue` | quotes the session decoded |
+| `tolmach_session_logons_total` | counter | `session`, `venue` | Logons the venue accepted |
+| `tolmach_session_logon_rejects_total` | counter | `session`, `venue` | Logons the venue refused |
+| `tolmach_session_seq_too_low_total` | counter | `session`, `venue` | venue messages below the expected MsgSeqNum |
+| `tolmach_session_rejects_total` | counter | `session`, `venue` | session-level Rejects (35=3) |
+| `tolmach_session_gaps_total` | counter | `session`, `venue` | inbound sequence gaps |
+| `tolmach_session_seq_resets_total` | counter | `session`, `venue` | numbers restarted at 1 for a new scheduled FIX session |
+| `tolmach_subscription_rejects_total` | counter | `session`, `venue` | market data subscriptions the venue rejected |
+| `tolmach_session_disconnects_total` | counter | `session`, `venue`, `reason` | connections that ended: `connect`, `connection`, `schedule`, `logout`, `logon_rejected`, `timeout`, `protocol`, `lease`, `shutdown` |
+| `tolmach_instrument_quotes_total` | counter | `venue`, `symbol` | quotes published |
+| `tolmach_instrument_last_quote_timestamp_seconds` | gauge | `venue`, `symbol` | when the latest quote was received (absent before the first) |
+| `tolmach_ws_client_connections` | gauge | `token` | WebSocket connections open now |
+| `tolmach_ws_client_connects_total`, `tolmach_ws_client_disconnects_total` | counter | `token` | WebSocket connections opened and closed |
+| `tolmach_ws_clients`, `tolmach_ws_messages_total`, `tolmach_ws_conflated_total` | | | all clients: open connections, quote messages written, quotes skipped by slow clients |
+| `tolmach_auth_failures_total`, `tolmach_ws_revoked_total`, `tolmach_auth_reloads_total`, `tolmach_auth_reload_failures_total`, `tolmach_auth_in_sync` | | | tokens (see [Tokens](#tokens-and-entitlements)) |
+| `tolmach_orders_in_doubt_total`, `tolmach_orders_unknown_executions_total` | counter | | orders the venue did not answer in time; executions for unknown orders |
+| `tolmach_wire_latency_seconds` | histogram | `session`, `venue` | venue time to decode |
+| `tolmach_fanout_latency_seconds` | histogram | | decode to WebSocket write |
+
+Alerts that know the venue's schedule do not fire in a daily break:
+
+```yaml
+- alert: TolmachSessionDown        # the venue is open, no replica has the session ready
+  expr: max by (session) (tolmach_session_scheduled) == 1 and max by (session) (tolmach_session_ready) == 0
+  for: 2m
+- alert: TolmachLeaders            # no replica, or more than one, holds the lease
+  expr: sum by (session) (tolmach_session_leader) != 1
+  for: 1m
+- alert: TolmachInstrumentQuiet    # one instrument stopped while its venue is open
+  expr: |
+    time() - max by (venue, symbol) (tolmach_instrument_last_quote_timestamp_seconds) > 60
+      and on (venue) max by (venue) (tolmach_session_scheduled) == 1
+  for: 2m
+- alert: TolmachSessionRefused     # the venue refuses our Logon or our sequence numbers
+  expr: sum by (session) (increase(tolmach_session_logon_rejects_total[10m]) + increase(tolmach_session_seq_too_low_total[10m])) > 0
+- alert: TolmachSessionFlapping    # drops that are neither the schedule nor a handover
+  expr: sum by (session) (increase(tolmach_session_disconnects_total{reason!~"schedule|lease|shutdown"}[15m])) > 3
+- alert: TolmachClientGone         # a client that should always be connected is not
+  expr: sum by (token) (tolmach_ws_client_connections{token="desk"}) == 0
+  for: 2m
+- alert: TolmachOrderInDoubt
+  expr: sum(increase(tolmach_orders_in_doubt_total[5m])) > 0
+```
 
 ## Performance
 
