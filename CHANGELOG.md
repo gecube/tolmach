@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A standby follows a new leader at once.** When the leader went away during a rollout, a
+  standby could dial it once more (the lease still named it) and wait out the 10 s connect
+  timeout before dialling the new leader, so its clients got no quotes for those 10 s. The dial
+  now gives up as soon as the lease names another leader.
+- **The connect timeout covers TLS and the WebSocket upgrade**, not only TCP: a peer that accepts
+  the connection and never answers no longer holds a relay or a forwarded order forever.
+
 ## 0.4.0 — 2026-12-22
 
 - **Metrics to alert on without reading logs.** `/metrics` gains:

@@ -803,8 +803,8 @@ mod tests {
 
     fn state() -> Arc<AppState> {
         let status = SessionStatus {
-            session: "integral-md".into(),
-            venue: "integral".into(),
+            session: "lmax-md".into(),
+            venue: "lmax".into(),
             role: tolmach_engine::ReplicaRole::Leader,
             state: "ready".into(),
             leader: None,
@@ -820,7 +820,7 @@ mod tests {
         counters.seq_resets.fetch_add(1, Ordering::Relaxed);
         counters.disconnected("schedule");
         let hub = Hub::new(16);
-        hub.declare(InstrumentKey::new("integral", "USD/JPY"));
+        hub.declare(InstrumentKey::new("lmax", "USD/JPY"));
         Arc::new(AppState {
             hub,
             sessions: vec![watch::channel(status).1],
@@ -830,8 +830,8 @@ mod tests {
             auth: crate::auth::LiveAuth::load(&Default::default()).unwrap(),
             orders: OrderRouter::new(Arc::new(tolmach_engine::MemoryOrderStore::new()), "test"),
             session_metrics: vec![SessionMetrics {
-                session: "integral-md".into(),
-                venue: "integral".into(),
+                session: "lmax-md".into(),
+                venue: "lmax".into(),
                 wire_latency: Arc::new(Histogram::default()),
                 counters,
                 schedule: tolmach_session::Schedule::fx_week(),
@@ -849,7 +849,7 @@ mod tests {
         let st = state();
         let recv = Utc.with_ymd_and_hms(2026, 12, 21, 22, 0, 13).unwrap();
         st.hub.publish(Quote {
-            key: InstrumentKey::new("integral", "EUR/USD"),
+            key: InstrumentKey::new("lmax", "EUR/USD"),
             bid: Some(Level::new(Decimal::new(117, 2), None)),
             ask: None,
             bids: vec![],
@@ -858,13 +858,13 @@ mod tests {
             venue_time: None,
             recv_time: recv,
         });
-        st.metrics.client_connected("shilan-dev");
-        st.metrics.client_connected("shilan-dev");
-        st.metrics.client_disconnected("shilan-dev");
+        st.metrics.client_connected("desk-a");
+        st.metrics.client_connected("desk-a");
+        st.metrics.client_disconnected("desk-a");
 
         let monday = Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap();
         let m = render_metrics(&st, monday);
-        let l = r#"{session="integral-md",venue="integral"}"#;
+        let l = r#"{session="lmax-md",venue="lmax"}"#;
         assert_eq!(sample(&m, &format!("tolmach_build_info{{version=\"{}\"}}", env!("CARGO_PKG_VERSION"))), Some("1"));
         assert_eq!(sample(&m, &format!("tolmach_session_scheduled{l}")), Some("1"));
         assert_eq!(sample(&m, &format!("tolmach_session_ready{l}")), Some("1"));
@@ -872,26 +872,23 @@ mod tests {
         assert_eq!(sample(&m, &format!("tolmach_session_seq_resets_total{l}")), Some("1"));
         assert_eq!(sample(&m, &format!("tolmach_session_seq_too_low_total{l}")), Some("0"));
         assert_eq!(
-            sample(
-                &m,
-                r#"tolmach_session_disconnects_total{session="integral-md",venue="integral",reason="schedule"}"#
-            ),
+            sample(&m, r#"tolmach_session_disconnects_total{session="lmax-md",venue="lmax",reason="schedule"}"#),
             Some("1")
         );
         assert_eq!(
-            sample(&m, r#"tolmach_session_disconnects_total{session="integral-md",venue="integral",reason="logout"}"#),
+            sample(&m, r#"tolmach_session_disconnects_total{session="lmax-md",venue="lmax",reason="logout"}"#),
             Some("0")
         );
-        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="integral",symbol="EUR/USD"}"#), Some("1"));
-        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="integral",symbol="USD/JPY"}"#), Some("0"));
+        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="lmax",symbol="EUR/USD"}"#), Some("1"));
+        assert_eq!(sample(&m, r#"tolmach_instrument_quotes_total{venue="lmax",symbol="USD/JPY"}"#), Some("0"));
         assert_eq!(
-            sample(&m, r#"tolmach_instrument_last_quote_timestamp_seconds{venue="integral",symbol="EUR/USD"}"#),
+            sample(&m, r#"tolmach_instrument_last_quote_timestamp_seconds{venue="lmax",symbol="EUR/USD"}"#),
             Some(recv.timestamp().to_string().as_str())
         );
-        assert!(!m.contains(r#"tolmach_instrument_last_quote_timestamp_seconds{venue="integral",symbol="USD/JPY"}"#));
-        assert_eq!(sample(&m, r#"tolmach_ws_client_connections{token="shilan-dev"}"#), Some("1"));
-        assert_eq!(sample(&m, r#"tolmach_ws_client_connects_total{token="shilan-dev"}"#), Some("2"));
-        assert_eq!(sample(&m, r#"tolmach_ws_client_disconnects_total{token="shilan-dev"}"#), Some("1"));
+        assert!(!m.contains(r#"tolmach_instrument_last_quote_timestamp_seconds{venue="lmax",symbol="USD/JPY"}"#));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_connections{token="desk-a"}"#), Some("1"));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_connects_total{token="desk-a"}"#), Some("2"));
+        assert_eq!(sample(&m, r#"tolmach_ws_client_disconnects_total{token="desk-a"}"#), Some("1"));
         assert_eq!(sample(&m, "tolmach_ws_clients"), Some("1"));
 
         // Saturday: the FX week is closed, whatever the session is doing.
